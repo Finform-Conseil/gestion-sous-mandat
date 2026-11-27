@@ -5046,6 +5046,122 @@ const CLIENT_GESTION_LIBRE = {
   ],
 };
 
+/*
+ * ÉVÉNEMENTS HISTORIQUES — GESTION LIBRE
+ *
+ * Les portefeuilles natifs de la maquette disposent de quelques événements
+ * historiques de démonstration afin de matérialiser les dépôts / retraits sur
+ * le graphique. Les portefeuilles importés utilisent leurs mouvements SGI réels.
+ */
+const CLIENT_PORTFOLIO_HISTORY_EVENTS = [
+  {
+    id: 'HIST-CL-001',
+    portefeuilleId: 'cl-pf-brvm',
+    date: '2025-10-15',
+    type: 'Dépôt',
+    montant: 18_000_000,
+    devise: 'XOF',
+    libelle: 'Renforcement de la réserve stratégique',
+  },
+  {
+    id: 'HIST-CL-002',
+    portefeuilleId: 'cl-pf-brvm-2',
+    date: '2025-12-08',
+    type: 'Dépôt',
+    montant: 9_500_000,
+    devise: 'XOF',
+    libelle: 'Dotation complémentaire au fonds patrimonial',
+  },
+  {
+    id: 'HIST-CL-003',
+    portefeuilleId: 'cl-pf-ngx',
+    date: '2026-02-16',
+    type: 'Dépôt',
+    montant: 22_000_000,
+    devise: 'NGN',
+    libelle: 'Apport de trésorerie de placement',
+  },
+  {
+    id: 'HIST-CL-004',
+    portefeuilleId: 'cl-pf-gse',
+    date: '2026-03-24',
+    type: 'Dépôt',
+    montant: 180_000,
+    devise: 'GHS',
+    libelle: 'Renforcement du portefeuille de trésorerie',
+  },
+  {
+    id: 'HIST-CL-005',
+    portefeuilleId: 'cl-pf-brvm',
+    date: '2026-05-21',
+    type: 'Retrait',
+    montant: 6_500_000,
+    devise: 'XOF',
+    libelle: 'Retrait de trésorerie institutionnelle',
+  },
+  {
+    id: 'HIST-CL-006',
+    portefeuilleId: 'cl-pf-ngx-2',
+    date: '2026-06-12',
+    type: 'Retrait',
+    montant: 8_000_000,
+    devise: 'NGN',
+    libelle: 'Décaissement partiel de la réserve long terme',
+  },
+  {
+    id: 'HIST-CL-007',
+    portefeuilleId: 'cl-pf-gse-2',
+    date: '2026-07-07',
+    type: 'Dépôt',
+    montant: 95_000,
+    devise: 'GHS',
+    libelle: 'Apport affecté aux actifs réels',
+  },
+];
+
+const clientHistoryEventDateIso = (value) => {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+
+  const fr = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (fr) {
+    return `${fr[3]}-${String(fr[2]).padStart(2, '0')}-${String(
+      fr[1]
+    ).padStart(2, '0')}`;
+  }
+
+  const date = new Date(raw);
+  return Number.isNaN(date.getTime()) ? '' : formatIsoLocalDate(date);
+};
+
+const clientHistoryEventType = (value) => {
+  const type = String(value || '').trim();
+  const lower = type.toLowerCase();
+
+  if (/d[ée]p[oô]t|apport|versement/.test(lower)) return 'Dépôt';
+  if (/retrait|d[ée]caissement/.test(lower)) return 'Retrait';
+  if (/coupon|int[ée]r[êe]t/.test(lower)) return 'Coupon / intérêt';
+  if (/dividende/.test(lower)) return 'Dividende';
+  if (/cession|vente/.test(lower)) return 'Cession / vente';
+  if (/achat|acquisition/.test(lower)) return 'Achat';
+  if (/loyer|distribution|rente/.test(lower)) return 'Distribution / revenu';
+
+  return type || 'Événement';
+};
+
+const clientHistoryEventTone = (type) => {
+  if (type === 'Dépôt') return C.teal;
+  if (type === 'Retrait') return C.coral;
+  if (type === 'Coupon / intérêt') return C.gold;
+  if (type === 'Dividende') return C.indigo;
+  if (type === 'Cession / vente') return '#8B5CF6';
+  if (type === 'Achat') return C.navy;
+  return '#8B93A7';
+};
+
 const CLIENT_CASHFLOWS = [
   {
     id: 'CF-CL-01',
@@ -40249,6 +40365,9 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   const [dateFinHistoriquePatrimoine, setDateFinHistoriquePatrimoine] =
     useState(HISTORY_PERIODS[HISTORY_PERIODS.length - 1]?.date || '');
 
+  const [evenementHistoriqueSelectionne, setEvenementHistoriqueSelectionne] =
+    useState(null);
+
   useEffect(() => {
     setDeviseLiquiditeTotale(devise);
     setDevisePerformanceYtd(devise);
@@ -40802,7 +40921,17 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     );
   };
 
-  const historiquePatrimoineDataComplet = HISTORY_PERIODS.map((period) => {
+  const historiqueLignePourDate = (date, label = null) => {
+    const period = {
+      date,
+      mois:
+        label ||
+        parseIsoLocalDate(date).toLocaleDateString('fr-FR', {
+          day: '2-digit',
+          month: 'short',
+        }),
+    };
+
     const valeursPortefeuilles = portefeuilles.map((portefeuille) => ({
       portefeuille,
       valeur: historiqueValeurPortefeuille(portefeuille, period),
@@ -40831,7 +40960,11 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     });
 
     return row;
-  });
+  };
+
+  const historiquePatrimoineDataComplet = HISTORY_PERIODS.map((period) =>
+    historiqueLignePourDate(period.date, period.mois)
+  );
 
   const historiquePeriodeInvalide =
     Boolean(dateDebutHistoriquePatrimoine && dateFinHistoriquePatrimoine) &&
@@ -40875,6 +41008,201 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       : historiqueSeriesDisponibles.filter(
           (serie) => serie.filtre === filtreHistoriquePatrimoine
         );
+
+  const historiqueEvenementsImportes = clientGetImportedMovements().map(
+    (mouvement) => ({
+      id: mouvement.id,
+      portefeuilleId: mouvement.portefeuilleId,
+      date: clientHistoryEventDateIso(
+        mouvement.dateReglement || mouvement.dateOperation
+      ),
+      type: clientHistoryEventType(mouvement.type),
+      montant: Math.abs(
+        Number(
+          mouvement.impactEspeces ||
+            mouvement.montantNet ||
+            mouvement.montantBrut ||
+            0
+        )
+      ),
+      devise: mouvement.devise,
+      libelle:
+        mouvement.commentaire ||
+        mouvement.instrument ||
+        mouvement.type ||
+        'Mouvement SGI',
+      source: mouvement.sourceImport || 'SGI',
+    })
+  );
+
+  const historiqueEvenementsRevenus = clientGetCashflows().map((flux) => ({
+    id: flux.id,
+    portefeuilleId: flux.portefeuilleId,
+    date: clientHistoryEventDateIso(flux.date),
+    type: clientHistoryEventType(flux.type),
+    montant: Math.abs(Number(flux.montant || 0)),
+    devise: flux.devise,
+    libelle: flux.instrument || flux.type,
+    source: 'Flux portefeuille',
+  }));
+
+  const historiqueEvenementsTous = [
+    ...CLIENT_PORTFOLIO_HISTORY_EVENTS.map((event) => ({
+      ...event,
+      date: clientHistoryEventDateIso(event.date),
+      type: clientHistoryEventType(event.type),
+      source: 'Historique de maquette',
+    })),
+    ...historiqueEvenementsImportes,
+    ...historiqueEvenementsRevenus,
+  ]
+    .map((event) => {
+      const portefeuille = portefeuilles.find(
+        (item) => item.id === event.portefeuilleId
+      );
+      return {
+        ...event,
+        portefeuille,
+        montantAffichage: convertCurrency(
+          Number(event.montant || 0),
+          event.devise || portefeuille?.devise || deviseHistoriqueAffichage,
+          deviseHistoriqueAffichage
+        ),
+      };
+    })
+    .filter((event) => event.date && event.portefeuille);
+
+  const historiqueEvenementDansLecture = (event) => {
+    if (vueHistoriquePatrimoine === 'consolide') return true;
+
+    if (vueHistoriquePatrimoine === 'pays') {
+      return (
+        filtreHistoriquePatrimoine === 'Tous' ||
+        event.portefeuille.pays === filtreHistoriquePatrimoine
+      );
+    }
+
+    return (
+      filtreHistoriquePatrimoine === 'Tous' ||
+      event.portefeuille.id === filtreHistoriquePatrimoine
+    );
+  };
+
+  const historiqueEvenementsVisibles = historiquePeriodeInvalide
+    ? []
+    : historiqueEvenementsTous.filter(
+        (event) =>
+          historiqueEvenementDansLecture(event) &&
+          (!dateDebutHistoriquePatrimoine ||
+            event.date >= dateDebutHistoriquePatrimoine) &&
+          (!dateFinHistoriquePatrimoine ||
+            event.date <= dateFinHistoriquePatrimoine)
+      );
+
+  const historiqueEvenementConcerneSerie = (event, serie) => {
+    if (serie.key === 'TOTAL') return true;
+    if (serie.key.startsWith('PAYS:')) {
+      return event.portefeuille.pays === serie.key.replace('PAYS:', '');
+    }
+    if (serie.key.startsWith('PF:')) {
+      return event.portefeuille.id === serie.key.replace('PF:', '');
+    }
+    return false;
+  };
+
+  const historiqueEvenementsParDate = historiqueEvenementsVisibles.reduce(
+    (acc, event) => {
+      if (!acc[event.date]) acc[event.date] = [];
+      acc[event.date].push(event);
+      return acc;
+    },
+    {}
+  );
+
+  const historiqueDatesGraphique = Array.from(
+    new Set([
+      ...historiquePatrimoineData.map((point) => point.date),
+      ...historiqueEvenementsVisibles.map((event) => event.date),
+    ])
+  ).sort();
+
+  const historiquePatrimoineChartData = historiqueDatesGraphique.map((date) => {
+    const historiqueMensuel = historiquePatrimoineData.find(
+      (point) => point.date === date
+    );
+    const row = historiqueMensuel || historiqueLignePourDate(date);
+    const events = historiqueEvenementsParDate[date] || [];
+
+    const enriched = {
+      ...row,
+      _events: events,
+    };
+
+    historiqueSeriesAffichees.forEach((serie) => {
+      const eventsSerie = events.filter((event) =>
+        historiqueEvenementConcerneSerie(event, serie)
+      );
+      enriched[`EVT:${serie.key}`] =
+        eventsSerie.length > 0 ? Number(row[serie.key] || 0) : null;
+      enriched[`EVENTS:${serie.key}`] = eventsSerie;
+    });
+
+    return enriched;
+  });
+
+  const historiqueTicksMensuels = historiquePatrimoineData.map(
+    (point) => point.date
+  );
+
+  const renderHistoriqueEventDot = (serie) => (props) => {
+    const { cx, cy, payload } = props;
+    const events = payload?.[`EVENTS:${serie.key}`] || [];
+    if (!events.length || !Number.isFinite(cx) || !Number.isFinite(cy)) {
+      return null;
+    }
+
+    const principal = events[0];
+    const color = clientHistoryEventTone(principal.type);
+    const tooltip = events
+      .map(
+        (event) =>
+          `${event.type} · ${event.libelle} · ${fmt(
+            Math.round(event.montantAffichage)
+          )} ${deviseHistoriqueAffichage} · ${event.portefeuille.sgi}`
+      )
+      .join('\n');
+
+    return (
+      <g
+        onClick={() => setEvenementHistoriqueSelectionne(principal)}
+        style={{ cursor: 'pointer' }}
+      >
+        <circle
+          cx={cx}
+          cy={cy}
+          r={events.length > 1 ? 6.5 : 5.5}
+          fill={color}
+          stroke="#fff"
+          strokeWidth={2}
+        >
+          <title>{tooltip}</title>
+        </circle>
+        {events.length > 1 && (
+          <text
+            x={cx}
+            y={cy + 2.7}
+            textAnchor="middle"
+            fontSize="7"
+            fontWeight="700"
+            fill="#fff"
+            pointerEvents="none"
+          >
+            {events.length}
+          </text>
+        )}
+      </g>
+    );
+  };
 
   const historiquePremierPoint = historiquePatrimoineData[0] || null;
   const historiqueDernierPoint =
@@ -41944,7 +42272,10 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
               Consultez l&apos;historique consolidé, comparez les pays ou isolez une
               SGI / un portefeuille. Pour un portefeuille précis, la série s&apos;affiche
               d&apos;abord dans sa devise native ; vous pouvez ensuite la convertir
-              dans une autre devise d&apos;investissement.
+              dans une autre devise d&apos;investissement. Les points colorés sur la
+              courbe matérialisent les dépôts, retraits, coupons, dividendes et
+              autres événements de gestion ; survolez-les pour lire le résumé ou
+              cliquez pour ouvrir le détail.
             </div>
           </div>
 
@@ -42130,7 +42461,12 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
               : `${historiquePremierPoint?.mois || '—'} → ${historiqueDernierPoint?.mois || '—'}`}
           </Badge>
           {!historiquePeriodeInvalide && (
-            <span>{historiquePatrimoineData.length} point(s) dans la période</span>
+            <>
+              <span>{historiquePatrimoineData.length} point(s) dans la période</span>
+              <Badge tone={historiqueEvenementsVisibles.length ? 'gold' : 'slate'}>
+                {historiqueEvenementsVisibles.length} événement(s) de gestion
+              </Badge>
+            </>
           )}
           {portefeuilleHistoriqueSelectionne && (
             <span>
@@ -42187,12 +42523,20 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           {historiquePatrimoineData.length > 0 && !historiquePeriodeInvalide ? (
           <ResponsiveContainer width="100%" height={285}>
             <LineChart
-              data={historiquePatrimoineData}
+              data={historiquePatrimoineChartData}
               margin={{ top: 12, right: 18, left: 8, bottom: 4 }}
             >
               <CartesianGrid stroke={C.line} vertical={false} />
               <XAxis
-                dataKey="mois"
+                dataKey="date"
+                ticks={historiqueTicksMensuels}
+                tickFormatter={(date) =>
+                  historiquePatrimoineData.find((point) => point.date === date)
+                    ?.mois ||
+                  parseIsoLocalDate(date).toLocaleDateString('fr-FR', {
+                    month: 'short',
+                  })
+                }
                 tick={{ fontSize: 10, fill: C.sub }}
                 axisLine={{ stroke: C.line }}
                 tickLine={false}
@@ -42212,9 +42556,13 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
               <Tooltip
                 formatter={(value, name) => [
                   `${fmt(Math.round(Number(value || 0)))} ${deviseHistoriqueAffichage}`,
-                  name,
+                  String(name || '').startsWith('Événement')
+                    ? 'Valeur du patrimoine au moment de l’événement'
+                    : name,
                 ]}
-                labelFormatter={(label) => `Période : ${label}`}
+                labelFormatter={(label) =>
+                  `Date : ${parseIsoLocalDate(label).toLocaleDateString('fr-FR')}`
+                }
                 contentStyle={{
                   borderRadius: 10,
                   border: `1px solid ${C.line}`,
@@ -42234,6 +42582,21 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                   dot={false}
                   activeDot={{ r: 4 }}
                   isAnimationActive={false}
+                />
+              ))}
+              {historiqueSeriesAffichees.map((serie) => (
+                <Line
+                  key={`event-${serie.key}`}
+                  type="linear"
+                  dataKey={`EVT:${serie.key}`}
+                  name={`Événement · ${serie.label}`}
+                  stroke="transparent"
+                  strokeWidth={0}
+                  connectNulls={false}
+                  dot={renderHistoriqueEventDot(serie)}
+                  activeDot={false}
+                  isAnimationActive={false}
+                  legendType="none"
                 />
               ))}
             </LineChart>
@@ -42266,13 +42629,112 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           </div>
 
           <div
+            className="mt-3 pt-3 flex items-center gap-x-4 gap-y-2 flex-wrap"
+            style={{ borderTop: `1px dashed ${C.line}` }}
+          >
+            <span className="text-[9px] font-semibold uppercase" style={{ color: C.sub }}>
+              Événements
+            </span>
+            {[
+              'Dépôt',
+              'Retrait',
+              'Coupon / intérêt',
+              'Dividende',
+              'Cession / vente',
+              'Achat',
+              'Distribution / revenu',
+            ].map((type) => (
+              <div key={type} className="flex items-center gap-1.5">
+                <span
+                  className="w-2.5 h-2.5 rounded-full"
+                  style={{ background: clientHistoryEventTone(type) }}
+                />
+                <span className="text-[9px]" style={{ color: C.sub }}>
+                  {type}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {evenementHistoriqueSelectionne &&
+            historiqueEvenementsVisibles.some(
+              (event) => event.id === evenementHistoriqueSelectionne.id
+            ) && (
+              <div
+                className="mt-3 p-3 rounded-xl border"
+                style={{
+                  borderColor: clientHistoryEventTone(
+                    evenementHistoriqueSelectionne.type
+                  ),
+                  background: '#FAFAFC',
+                }}
+              >
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full"
+                        style={{
+                          background: clientHistoryEventTone(
+                            evenementHistoriqueSelectionne.type
+                          ),
+                        }}
+                      />
+                      <div className="text-xs font-bold" style={{ color: C.ink }}>
+                        {evenementHistoriqueSelectionne.type}
+                      </div>
+                      <Badge tone="slate">
+                        {parseIsoLocalDate(
+                          evenementHistoriqueSelectionne.date
+                        ).toLocaleDateString('fr-FR')}
+                      </Badge>
+                    </div>
+                    <div className="text-[11px] mt-1" style={{ color: C.ink }}>
+                      {evenementHistoriqueSelectionne.libelle}
+                    </div>
+                    <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                      {evenementHistoriqueSelectionne.portefeuille.sgi} ·{' '}
+                      {evenementHistoriqueSelectionne.portefeuille.nom}
+                    </div>
+                  </div>
+
+                  <div className="text-right">
+                    <div
+                      className="text-sm font-bold"
+                      style={{
+                        color: clientHistoryEventTone(
+                          evenementHistoriqueSelectionne.type
+                        ),
+                        ...F_MONO,
+                      }}
+                    >
+                      {evenementHistoriqueSelectionne.type === 'Retrait' ? '−' : '+'}
+                      {fmt(
+                        Math.round(
+                          evenementHistoriqueSelectionne.montantAffichage
+                        )
+                      )}{' '}
+                      {deviseHistoriqueAffichage}
+                    </div>
+                    <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                      Source : {evenementHistoriqueSelectionne.source || 'Gestion libre'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+          <div
             className="mt-4 p-3 rounded-xl text-[9px]"
             style={{ background: '#F4F6FB', color: C.sub }}
           >
             <b style={{ color: C.ink }}>Historique de maquette :</b> les portefeuilles
             natifs utilisent une reconstitution déterministe cohérente avec leur valeur
-            actuelle. En production, cette série doit être alimentée par les
-            valorisations historiques réelles de chaque compte / SGI.
+            actuelle. Les marqueurs de dépôts / retraits natifs sont illustratifs ;
+            pour les comptes SGI importés, le graphique reprend les mouvements historiques
+            chargés dans la feuille « Mouvements ». En production, la courbe et les événements
+            doivent être alimentés par les valorisations et écritures réelles de chaque
+            compte / SGI.
           </div>
         </div>
       </Card>
