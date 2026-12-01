@@ -5430,6 +5430,11 @@ const CLIENT_NAV = [
     icon: ArrowDownRight,
   },
   {
+    id: 'client-placement-committee',
+    label: 'Comité de placement',
+    icon: AlertTriangle,
+  },
+  {
     id: 'client-investment-committee',
     label: "Comité d'investissement",
     icon: FileBarChart2,
@@ -6958,6 +6963,211 @@ const CLIENT_ALLOCATION_MINIMUMS_DEFAULT = {
   Liquidité: 5,
 };
 
+/*
+ * POLITIQUE DE PLACEMENT PAR HORIZON — GESTION LIBRE
+ *
+ * Les bornes sont volontairement séparées :
+ * - Court terme : 0 à 12 mois
+ * - Moyen terme : > 12 mois à 5 ans
+ * - Long terme : > 5 ans
+ *
+ * Les limites par horizon complètent les limites globales du mandat :
+ * une classe d'actifs doit respecter les deux niveaux de contrainte.
+ */
+const CLIENT_PLACEMENT_HORIZONS = [
+  {
+    id: 'court',
+    label: 'Court terme',
+    plage: '0 à 12 mois',
+    description:
+      'Ressources mobilisables rapidement : priorité à la liquidité, à la sécurité et à la faible volatilité.',
+  },
+  {
+    id: 'moyen',
+    label: 'Moyen terme',
+    plage: '> 12 mois à 5 ans',
+    description:
+      'Ressources dont l’utilisation est différée : recherche d’un équilibre entre rendement, risque et disponibilité.',
+  },
+  {
+    id: 'long',
+    label: 'Long terme',
+    plage: '> 5 ans',
+    description:
+      'Ressources structurelles : capacité à supporter des actifs plus longs, plus volatils ou moins liquides.',
+  },
+];
+
+const CLIENT_HORIZON_RESOURCE_PRESETS = {
+  general: { court: 25, moyen: 35, long: 40 },
+  banque: { court: 45, moyen: 35, long: 20 },
+  assurance: { court: 25, moyen: 40, long: 35 },
+  retraite: { court: 15, moyen: 30, long: 55 },
+};
+
+const clientDefaultHorizonLimitForClass = (classe, horizon) => {
+  const defaults = {
+    court: {
+      Liquidité: [20, 100],
+      'Titres monétaires / Bons du Trésor': [0, 70],
+      'Dépôts à terme / interbancaires': [0, 60],
+      'Dépôts à terme': [0, 60],
+      'Obligations cotées': [0, 40],
+      'Obligations non cotées': [0, 10],
+      'Actions cotées': [0, 5],
+      'Actions non cotées': [0, 0],
+      FCP: [0, 40],
+      FCTC: [0, 10],
+      Immobilier: [0, 0],
+      Infrastructures: [0, 0],
+      'Private Equity': [0, 0],
+    },
+    moyen: {
+      Liquidité: [5, 35],
+      'Titres monétaires / Bons du Trésor': [0, 45],
+      'Dépôts à terme / interbancaires': [0, 45],
+      'Dépôts à terme': [0, 45],
+      'Obligations cotées': [20, 80],
+      'Obligations non cotées': [0, 35],
+      'Actions cotées': [0, 25],
+      'Actions non cotées': [0, 10],
+      FCP: [0, 35],
+      FCTC: [0, 25],
+      Immobilier: [0, 15],
+      Infrastructures: [0, 10],
+      'Private Equity': [0, 5],
+    },
+    long: {
+      Liquidité: [2, 20],
+      'Titres monétaires / Bons du Trésor': [0, 20],
+      'Dépôts à terme / interbancaires': [0, 25],
+      'Dépôts à terme': [0, 25],
+      'Obligations cotées': [15, 70],
+      'Obligations non cotées': [0, 45],
+      'Actions cotées': [10, 45],
+      'Actions non cotées': [0, 25],
+      FCP: [0, 35],
+      FCTC: [0, 30],
+      Immobilier: [0, 30],
+      Infrastructures: [0, 25],
+      'Private Equity': [0, 20],
+    },
+  };
+
+  const configured = defaults[horizon]?.[classe];
+  if (configured) return { min: configured[0], max: configured[1] };
+
+  // Une classe personnalisée reste ouverte par défaut, mais avec un plafond
+  // plus prudent sur les horizons courts.
+  return horizon === 'court'
+    ? { min: 0, max: 10 }
+    : horizon === 'moyen'
+    ? { min: 0, max: 30 }
+    : { min: 0, max: 50 };
+};
+
+const clientBuildHorizonPolicyDefault = (
+  institutionType = clientLoadInstitutionType(),
+  classes = CLIENT_ASSET_CLASS_ORDER
+) => {
+  const resources =
+    CLIENT_HORIZON_RESOURCE_PRESETS[institutionType] ||
+    CLIENT_HORIZON_RESOURCE_PRESETS.general;
+
+  return {
+    ressourcesPct: { ...resources },
+    limites: Object.fromEntries(
+      CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
+        horizon.id,
+        Object.fromEntries(
+          classes.map((classe) => [
+            classe,
+            clientDefaultHorizonLimitForClass(classe, horizon.id),
+          ])
+        ),
+      ])
+    ),
+  };
+};
+
+const CLIENT_HORIZON_POLICY_STORAGE_KEY =
+  'opcvm-gsm-client-placement-horizon-policy-v1';
+
+const clientLoadHorizonPolicy = (
+  institutionType = clientLoadInstitutionType(),
+  classes = CLIENT_ASSET_CLASS_ORDER
+) => {
+  const defaults = clientBuildHorizonPolicyDefault(institutionType, classes);
+  if (typeof window === 'undefined') return defaults;
+
+  try {
+    const saved = JSON.parse(
+      window.localStorage.getItem(CLIENT_HORIZON_POLICY_STORAGE_KEY) || '{}'
+    );
+
+    return {
+      ressourcesPct: {
+        ...defaults.ressourcesPct,
+        ...(saved?.ressourcesPct || {}),
+      },
+      limites: Object.fromEntries(
+        CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
+          horizon.id,
+          Object.fromEntries(
+            classes.map((classe) => {
+              const savedBound = saved?.limites?.[horizon.id]?.[classe];
+              const fallback = defaults.limites[horizon.id][classe];
+              return [
+                classe,
+                {
+                  min: Number.isFinite(Number(savedBound?.min))
+                    ? Math.max(0, Math.min(100, Number(savedBound.min)))
+                    : fallback.min,
+                  max: Number.isFinite(Number(savedBound?.max))
+                    ? Math.max(0, Math.min(100, Number(savedBound.max)))
+                    : fallback.max,
+                },
+              ];
+            })
+          ),
+        ])
+      ),
+    };
+  } catch {
+    return defaults;
+  }
+};
+
+const clientPersistHorizonPolicy = (policy) => {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CLIENT_HORIZON_POLICY_STORAGE_KEY,
+      JSON.stringify(policy)
+    );
+  } catch {
+    // La maquette reste fonctionnelle si le stockage navigateur est indisponible.
+  }
+};
+
+const clientOpportunityHorizonKey = (opportunity) => {
+  const value = String(opportunity?.horizon || '').toLowerCase();
+
+  if (/0[–-]1|0[–-]2|court|moins d.?1|trésorerie|tresorerie/.test(value)) {
+    return 'court';
+  }
+  if (/5[–-]10|5[–-]8|3[–-]7|long|maturité|maturite|> ?5/.test(value)) {
+    return 'long';
+  }
+  if (/1[–-]5|1[–-]7|2[–-]5|2[–-]7|3[–-]5|moyen/.test(value)) {
+    return 'moyen';
+  }
+
+  // Horizons larges : on retient le moyen terme par défaut pour l'analyse.
+  if (/1[–-]10|3[–-]10/.test(value)) return 'moyen';
+  return 'moyen';
+};
+
 const CLIENT_ALLOCATION_MINIMUMS_STORAGE_KEY =
   'opcvm-gsm-client-allocation-minimums-v1';
 
@@ -7273,6 +7483,448 @@ const clientPortfolioDetailedAmounts = (portefeuille) => {
     map[classe] = Number(map[classe] || 0) + clientLineValue(ligne);
   });
   return map;
+};
+
+
+/* ---------------- CONFORMITÉ POLITIQUE DE PLACEMENT — GESTION LIBRE ----------------
+ *
+ * Moteur partagé entre la Vue consolidée et le Comité de placement.
+ * Il compare :
+ * 1) les bornes globales du mandat ;
+ * 2) les poches Court / Moyen / Long terme ;
+ * 3) les min/max de chaque classe dans chaque poche.
+ *
+ * Les montants de correction sont indicatifs : ils servent de base de décision
+ * au Comité de placement et ne déclenchent aucune opération automatiquement.
+ */
+const clientPlacementSlug = (value) =>
+  String(value || 'item')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+
+const clientPlacementHorizonForPosition = (classe, instrument = '') => {
+  const classeNorm = String(classe || '').toLowerCase();
+  const instrumentNorm = String(instrument || '').toLowerCase();
+
+  if (
+    classeNorm.includes('liquid') ||
+    classeNorm.includes('monétaire') ||
+    classeNorm.includes('monetaire') ||
+    classeNorm.includes('dépôt') ||
+    classeNorm.includes('depot') ||
+    /bon[s]? du tr[ée]sor|t-bill|treasury bill/.test(instrumentNorm)
+  ) {
+    return 'court';
+  }
+
+  if (
+    classeNorm.includes('action') ||
+    classeNorm.includes('immobilier') ||
+    classeNorm.includes('infrastructure') ||
+    classeNorm.includes('private equity') ||
+    classeNorm.includes('non cot')
+  ) {
+    return 'long';
+  }
+
+  if (classeNorm === 'fctc') return 'long';
+  if (classeNorm === 'fcp') return 'moyen';
+
+  if (classeNorm.includes('obligation')) {
+    const yearMatch = String(instrument || '').match(/\b(20\d{2})\b/);
+    if (yearMatch) {
+      const maturityYear = Number(yearMatch[1]);
+      const currentYear = new Date().getFullYear();
+      const years = maturityYear - currentYear;
+      if (years <= 1) return 'court';
+      if (years <= 5) return 'moyen';
+      return 'long';
+    }
+    return 'moyen';
+  }
+
+  return 'moyen';
+};
+
+const clientBuildPlacementCompliance = ({
+  portefeuilles = clientGetPortfolios(),
+  devise = 'XOF',
+  policy = null,
+  minimums = null,
+  maximums = null,
+} = {}) => {
+  const institutionType = clientLoadInstitutionType();
+  const detectedClasses = Array.from(
+    new Set([
+      ...CLIENT_ASSET_CLASS_ORDER,
+      ...portefeuilles.flatMap((portefeuille) =>
+        (portefeuille.lignes || [])
+          .map((ligne) => clientDetailedAssetClass(ligne.instrument))
+          .filter(Boolean)
+      ),
+    ])
+  );
+
+  const horizonPolicy =
+    policy || clientLoadHorizonPolicy(institutionType, detectedClasses);
+  const globalMinimums = minimums || clientLoadAllocationMinimums();
+  const globalMaximums = maximums || clientLoadAllocationLimits();
+
+  const patrimoine = portefeuilles.reduce(
+    (sum, portefeuille) =>
+      sum + clientPortfolioValueIn(portefeuille, devise),
+    0
+  );
+
+  const positions = [];
+  portefeuilles.forEach((portefeuille) => {
+    const cash = clientCashIn(portefeuille, devise);
+    if (cash > 0) {
+      positions.push({
+        id: `${portefeuille.id}-cash`,
+        portefeuilleId: portefeuille.id,
+        portefeuille: portefeuille.nom,
+        sgi: portefeuille.sgi,
+        classe: 'Liquidité',
+        instrument: 'Compte espèces',
+        horizon: 'court',
+        montant: cash,
+      });
+    }
+
+    (portefeuille.lignes || []).forEach((ligne, index) => {
+      const classe = clientDetailedAssetClass(ligne.instrument);
+      const montant = convertCurrency(
+        clientLineValue(ligne),
+        portefeuille.devise,
+        devise
+      );
+      if (montant <= 0) return;
+
+      positions.push({
+        id: `${portefeuille.id}-${index}-${clientPlacementSlug(ligne.instrument)}`,
+        portefeuilleId: portefeuille.id,
+        portefeuille: portefeuille.nom,
+        sgi: portefeuille.sgi,
+        classe,
+        instrument: ligne.instrument,
+        horizon: clientPlacementHorizonForPosition(
+          classe,
+          ligne.instrument
+        ),
+        montant,
+      });
+    });
+  });
+
+  const globalByClass = {};
+  const horizonByClass = {
+    court: {},
+    moyen: {},
+    long: {},
+  };
+  const horizonTotals = {
+    court: 0,
+    moyen: 0,
+    long: 0,
+  };
+
+  detectedClasses.forEach((classe) => {
+    globalByClass[classe] = 0;
+    CLIENT_PLACEMENT_HORIZONS.forEach((horizon) => {
+      horizonByClass[horizon.id][classe] = 0;
+    });
+  });
+
+  positions.forEach((position) => {
+    globalByClass[position.classe] =
+      Number(globalByClass[position.classe] || 0) +
+      Number(position.montant || 0);
+
+    if (!horizonByClass[position.horizon]) {
+      horizonByClass[position.horizon] = {};
+    }
+    horizonByClass[position.horizon][position.classe] =
+      Number(horizonByClass[position.horizon][position.classe] || 0) +
+      Number(position.montant || 0);
+    horizonTotals[position.horizon] =
+      Number(horizonTotals[position.horizon] || 0) +
+      Number(position.montant || 0);
+  });
+
+  const alerts = [];
+  const horizonSummary = CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
+    const resourcePct = Number(
+      horizonPolicy?.ressourcesPct?.[horizon.id] || 0
+    );
+    const targetAmount = (patrimoine * resourcePct) / 100;
+    const actualAmount = Number(horizonTotals[horizon.id] || 0);
+    const actualPct =
+      patrimoine > 0 ? (actualAmount / patrimoine) * 100 : 0;
+    const gapAmount = actualAmount - targetAmount;
+    const gapPct = actualPct - resourcePct;
+
+    if (patrimoine > 0 && Math.abs(gapPct) >= 0.5) {
+      alerts.push({
+        id: `horizon-balance-${horizon.id}`,
+        type: gapAmount > 0 ? 'Dépassement' : 'Sous-allocation',
+        scope: 'Poche de ressources',
+        horizon: horizon.id,
+        horizonLabel: horizon.label,
+        plage: horizon.plage,
+        classe: 'Ensemble de la poche',
+        currentPct: actualPct,
+        minPct: resourcePct,
+        maxPct: resourcePct,
+        correctionAmount: Math.abs(gapAmount),
+        direction: gapAmount > 0 ? 'reduire' : 'renforcer',
+        severity:
+          Math.abs(gapPct) >= 5 ? 'critique' : 'attention',
+        message:
+          gapAmount > 0
+            ? `${horizon.label} représente ${actualPct.toFixed(
+                1
+              )}% du patrimoine contre ${resourcePct.toFixed(
+                1
+              )}% de ressources prévues.`
+            : `${horizon.label} ne représente que ${actualPct.toFixed(
+                1
+              )}% du patrimoine contre ${resourcePct.toFixed(
+                1
+              )}% de ressources prévues.`,
+      });
+    }
+
+    return {
+      ...horizon,
+      resourcePct,
+      targetAmount,
+      actualAmount,
+      actualPct,
+      gapAmount,
+      gapPct,
+    };
+  });
+
+  detectedClasses.forEach((classe) => {
+    const amount = Number(globalByClass[classe] || 0);
+    const currentPct =
+      patrimoine > 0 ? (amount / patrimoine) * 100 : 0;
+    const minPct = Math.max(
+      0,
+      Math.min(100, Number(globalMinimums?.[classe] ?? 0))
+    );
+    const maxPct = Math.max(
+      minPct,
+      Math.min(100, Number(globalMaximums?.[classe] ?? 100))
+    );
+
+    if (currentPct > maxPct + 0.01) {
+      const correctionAmount =
+        amount - (patrimoine * maxPct) / 100;
+      alerts.push({
+        id: `global-max-${clientPlacementSlug(classe)}`,
+        type: 'Dépassement',
+        scope: 'Limite globale',
+        horizon: null,
+        horizonLabel: 'Global',
+        classe,
+        currentPct,
+        minPct,
+        maxPct,
+        correctionAmount,
+        direction: 'reduire',
+        severity:
+          currentPct - maxPct >= 5 ? 'critique' : 'attention',
+        message: `${classe} est à ${currentPct.toFixed(
+          1
+        )}% pour un maximum global de ${maxPct.toFixed(1)}%.`,
+      });
+    } else if (currentPct < minPct - 0.01) {
+      const correctionAmount =
+        (patrimoine * minPct) / 100 - amount;
+      alerts.push({
+        id: `global-min-${clientPlacementSlug(classe)}`,
+        type: 'Sous-allocation',
+        scope: 'Limite globale',
+        horizon: null,
+        horizonLabel: 'Global',
+        classe,
+        currentPct,
+        minPct,
+        maxPct,
+        correctionAmount,
+        direction: 'renforcer',
+        severity:
+          minPct - currentPct >= 5 ? 'critique' : 'attention',
+        message: `${classe} est à ${currentPct.toFixed(
+          1
+        )}% pour un minimum global de ${minPct.toFixed(1)}%.`,
+      });
+    }
+  });
+
+  CLIENT_PLACEMENT_HORIZONS.forEach((horizon) => {
+    const summary = horizonSummary.find(
+      (item) => item.id === horizon.id
+    );
+    const pocketAmount = Number(summary?.targetAmount || 0);
+
+    detectedClasses.forEach((classe) => {
+      const amount = Number(
+        horizonByClass?.[horizon.id]?.[classe] || 0
+      );
+      const bounds =
+        horizonPolicy?.limites?.[horizon.id]?.[classe] ||
+        clientDefaultHorizonLimitForClass(classe, horizon.id);
+      const minPct = Math.max(
+        0,
+        Math.min(100, Number(bounds?.min ?? 0))
+      );
+      const maxPct = Math.max(
+        minPct,
+        Math.min(100, Number(bounds?.max ?? 100))
+      );
+      const currentPct =
+        pocketAmount > 0 ? (amount / pocketAmount) * 100 : 0;
+
+      if (currentPct > maxPct + 0.01) {
+        const correctionAmount =
+          amount - (pocketAmount * maxPct) / 100;
+        alerts.push({
+          id: `horizon-max-${horizon.id}-${clientPlacementSlug(classe)}`,
+          type: 'Dépassement',
+          scope: 'Limite par horizon',
+          horizon: horizon.id,
+          horizonLabel: horizon.label,
+          plage: horizon.plage,
+          classe,
+          currentPct,
+          minPct,
+          maxPct,
+          correctionAmount,
+          direction: 'reduire',
+          severity:
+            currentPct - maxPct >= 5 ? 'critique' : 'attention',
+          message: `${classe} représente ${currentPct.toFixed(
+            1
+          )}% de la poche ${horizon.label}, pour un maximum de ${maxPct.toFixed(
+            1
+          )}%.`,
+        });
+      } else if (currentPct < minPct - 0.01) {
+        const correctionAmount =
+          (pocketAmount * minPct) / 100 - amount;
+        alerts.push({
+          id: `horizon-min-${horizon.id}-${clientPlacementSlug(classe)}`,
+          type: 'Sous-allocation',
+          scope: 'Limite par horizon',
+          horizon: horizon.id,
+          horizonLabel: horizon.label,
+          plage: horizon.plage,
+          classe,
+          currentPct,
+          minPct,
+          maxPct,
+          correctionAmount,
+          direction: 'renforcer',
+          severity:
+            minPct - currentPct >= 5 ? 'critique' : 'attention',
+          message: `${classe} ne représente que ${currentPct.toFixed(
+            1
+          )}% de la poche ${horizon.label}, pour un minimum de ${minPct.toFixed(
+            1
+          )}%.`,
+        });
+      }
+    });
+  });
+
+  const alertById = Object.fromEntries(
+    alerts.map((alert) => [alert.id, alert])
+  );
+
+  const proposals = alerts.map((alert, index) => {
+    const isReduce = alert.direction === 'reduire';
+    const horizon =
+      CLIENT_PLACEMENT_HORIZONS.find(
+        (item) => item.id === alert.horizon
+      ) || null;
+
+    let targetLabel = 'Liquidité';
+    if (isReduce && alert.horizon) {
+      const candidates = alerts
+        .filter(
+          (candidate) =>
+            candidate.horizon === alert.horizon &&
+            candidate.direction === 'renforcer' &&
+            candidate.classe !== 'Ensemble de la poche'
+        )
+        .sort(
+          (a, b) =>
+            Number(b.correctionAmount || 0) -
+            Number(a.correctionAmount || 0)
+        );
+      targetLabel = candidates[0]?.classe || 'Liquidité';
+    }
+
+    return {
+      id: `PL-${String(index + 1).padStart(3, '0')}-${alert.id}`,
+      alertId: alert.id,
+      scope: alert.scope,
+      horizon: alert.horizon,
+      horizonLabel: alert.horizonLabel,
+      plage: alert.plage || horizon?.plage || '',
+      classe: alert.classe,
+      action: isReduce ? 'Réduire / réallouer' : 'Renforcer',
+      sens: isReduce ? 'Vente' : 'Achat',
+      montant: Number(alert.correctionAmount || 0),
+      devise,
+      cible:
+        alert.classe === 'Ensemble de la poche'
+          ? isReduce
+            ? 'Poche temporelle sous-allouée'
+            : 'Poche temporelle sur-allouée'
+          : isReduce
+          ? targetLabel
+          : alert.classe,
+      justification: alert.message,
+      priorite:
+        alert.severity === 'critique' ? 'Haute' : 'Normale',
+      statut: 'À décider',
+    };
+  });
+
+  const totalCorrection = alerts.reduce(
+    (sum, alert) => sum + Number(alert.correctionAmount || 0),
+    0
+  );
+
+  return {
+    patrimoine,
+    devise,
+    positions,
+    horizonPolicy,
+    horizonSummary,
+    globalByClass,
+    horizonByClass,
+    alerts,
+    alertById,
+    proposals,
+    totalCorrection,
+    criticalCount: alerts.filter(
+      (alert) => alert.severity === 'critique'
+    ).length,
+    exceedanceCount: alerts.filter(
+      (alert) => alert.type === 'Dépassement'
+    ).length,
+    shortfallCount: alerts.filter(
+      (alert) => alert.type === 'Sous-allocation'
+    ).length,
+  };
 };
 
 const CLIENT_ASSET_EXPECTED_RETURN = {
@@ -37064,10 +37716,17 @@ function Comite({
   const [seance, setSeance] = useState(() => {
     const stocke = comiteLireStockage(COMITE_SEANCE_STORAGE_KEY, {});
     return {
-      heureDebut: '09:00', seuilQuorumPct: 50, presences: {},
-      agenda: COMITE_AGENDA_INITIAL.map((p) => ({ ...p })),
-      sujetPrecedent: '', commentairesAllocation: '', ...stocke,
-      agenda: comiteAgendaNormalise(stocke.agenda),
+      heureDebut: '09:00',
+      seuilQuorumPct: 50,
+      presences: {},
+      sujetPrecedent: '',
+      commentairesAllocation: '',
+      ...stocke,
+      agenda: comiteAgendaNormalise(
+        Array.isArray(stocke.agenda) && stocke.agenda.length
+          ? stocke.agenda
+          : COMITE_AGENDA_INITIAL.map((p) => ({ ...p }))
+      ),
     };
   });
   const [archivesComite, setArchivesComite] = useState(() => {
@@ -40346,6 +41005,22 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   ] = useState(() => clientLoadCustomAssetClasses());
   const [nouvelleClasseActif, setNouvelleClasseActif] = useState('');
 
+  const [politiqueHorizons, setPolitiqueHorizons] = useState(() =>
+    clientLoadHorizonPolicy(
+      clientLoadInstitutionType(),
+      CLIENT_ASSET_CLASS_ORDER
+    )
+  );
+  const [politiqueHorizonsBrouillon, setPolitiqueHorizonsBrouillon] = useState(
+    () =>
+      clientLoadHorizonPolicy(
+        clientLoadInstitutionType(),
+        CLIENT_ASSET_CLASS_ORDER
+      )
+  );
+  const [horizonParametrageActif, setHorizonParametrageActif] =
+    useState('court');
+
   const [messageValidationParametrage, setMessageValidationParametrage] =
     useState('');
 
@@ -40413,6 +41088,53 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   const profilInstitutionnelBrouillon =
     CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[typeInstitutionBrouillon] ||
     CLIENT_INSTITUTION_ASSET_CLASS_PRESETS.general;
+
+  const politiqueHorizonsNormalisee = {
+    ressourcesPct: {
+      court: Number(politiqueHorizons?.ressourcesPct?.court || 0),
+      moyen: Number(politiqueHorizons?.ressourcesPct?.moyen || 0),
+      long: Number(politiqueHorizons?.ressourcesPct?.long || 0),
+    },
+    limites: politiqueHorizons?.limites || {},
+  };
+
+  const totalRessourcesHorizons = CLIENT_PLACEMENT_HORIZONS.reduce(
+    (somme, horizon) =>
+      somme +
+      Number(politiqueHorizonsBrouillon?.ressourcesPct?.[horizon.id] || 0),
+    0
+  );
+
+  const limiteHorizonBrouillon = (horizonId, classe) =>
+    politiqueHorizonsBrouillon?.limites?.[horizonId]?.[classe] ||
+    clientDefaultHorizonLimitForClass(classe, horizonId);
+
+  const mettreAJourRessourceHorizon = (horizonId, value) => {
+    setPolitiqueHorizonsBrouillon((current) => ({
+      ...current,
+      ressourcesPct: {
+        ...(current?.ressourcesPct || {}),
+        [horizonId]: value,
+      },
+    }));
+  };
+
+  const mettreAJourLimiteHorizon = (horizonId, classe, borne, value) => {
+    setPolitiqueHorizonsBrouillon((current) => ({
+      ...current,
+      limites: {
+        ...(current?.limites || {}),
+        [horizonId]: {
+          ...(current?.limites?.[horizonId] || {}),
+          [classe]: {
+            ...(current?.limites?.[horizonId]?.[classe] ||
+              clientDefaultHorizonLimitForClass(classe, horizonId)),
+            [borne]: value,
+          },
+        },
+      },
+    }));
+  };
 
   const critereAutorise = (groupe, valeur, source = criteresInvestissement) =>
     source?.[groupe]?.[valeur] !== false;
@@ -40516,6 +41238,14 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   );
   const alertesMaximum = allocationControle.filter((part) => part.depassement > 0);
   const alertesMinimum = allocationControle.filter((part) => part.sousMinimum > 0);
+
+  const conformitePolitiquePlacement = clientBuildPlacementCompliance({
+    portefeuilles,
+    devise,
+    policy: politiqueHorizons,
+    minimums: minimumsAllocation,
+    maximums: limitesAllocation,
+  });
 
   const montantActifDansPortefeuille = (portefeuille, classeActif) => {
     if (classeActif === 'Liquidité') {
@@ -41224,8 +41954,55 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       : 0;
 
   const opportunitesParClasse = allocationControle.map((part) => {
-    const catalogue =
+    const catalogueBrut =
       CLIENT_INVESTMENT_OPPORTUNITY_CATALOG[part.name] || [];
+
+    const capacitesParHorizon = Object.fromEntries(
+      CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
+        const ressourcePct = Number(
+          politiqueHorizonsNormalisee.ressourcesPct[horizon.id] || 0
+        );
+        const pocheMontant = (patrimoine * ressourcePct) / 100;
+        const borne =
+          politiqueHorizonsNormalisee.limites?.[horizon.id]?.[part.name] ||
+          clientDefaultHorizonLimitForClass(part.name, horizon.id);
+        const minimumPct = Number(borne?.min || 0);
+        const maximumPct = Number(borne?.max ?? 100);
+        const enveloppeMax = (pocheMontant * maximumPct) / 100;
+        const enveloppeMin = (pocheMontant * minimumPct) / 100;
+
+        return [
+          horizon.id,
+          {
+            ...horizon,
+            ressourcePct,
+            pocheMontant,
+            minimumPct,
+            maximumPct,
+            enveloppeMin,
+            enveloppeMax,
+          },
+        ];
+      })
+    );
+
+    const catalogue = catalogueBrut.map((opportunite) => {
+      const horizonRessource = clientOpportunityHorizonKey(opportunite);
+      const capaciteHorizon = capacitesParHorizon[horizonRessource];
+      return {
+        ...opportunite,
+        horizonRessource,
+        horizonRessourceLabel:
+          CLIENT_PLACEMENT_HORIZONS.find(
+            (item) => item.id === horizonRessource
+          )?.label || 'Moyen terme',
+        limiteHorizonPct: capaciteHorizon?.maximumPct ?? 100,
+        enveloppeHorizonMax: capaciteHorizon?.enveloppeMax || 0,
+        eligibleHorizon:
+          Number(capaciteHorizon?.maximumPct || 0) > 0 &&
+          critereAutorise('classesActifs', part.name),
+      };
+    });
     const capacitePts = Math.max(0, Number(part.marge || 0));
     const capaciteMontant =
       patrimoine > 0 ? (patrimoine * capacitePts) / 100 : 0;
@@ -41263,6 +42040,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     return {
       ...part,
       catalogue,
+      capacitesParHorizon,
       capacitePts,
       capaciteMontant,
       mobilisableMaintenant,
@@ -41586,6 +42364,15 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   const ouvrirParametrage = () => {
     setMessageValidationParametrage('');
     setTypeInstitutionBrouillon(typeInstitution);
+    const politiqueChargee = clientLoadHorizonPolicy(
+      typeInstitution,
+      clientBuildAssetClassOrder(
+        typeInstitution,
+        classesActifsPersonnalisees,
+        classesActifsDetectees
+      )
+    );
+    setPolitiqueHorizonsBrouillon(politiqueChargee);
     setClassesActifsPersonnaliseesBrouillon([
       ...classesActifsPersonnalisees,
     ]);
@@ -41659,6 +42446,18 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       ...current,
       [classe]: 100,
     }));
+    setPolitiqueHorizonsBrouillon((current) => ({
+      ...current,
+      limites: Object.fromEntries(
+        CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
+          horizon.id,
+          {
+            ...(current?.limites?.[horizon.id] || {}),
+            [classe]: clientDefaultHorizonLimitForClass(classe, horizon.id),
+          },
+        ])
+      ),
+    }));
     setCriteresBrouillon((current) => ({
       ...current,
       classesActifs: {
@@ -41727,6 +42526,26 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         ...Object.fromEntries(nextClasses.map((classe) => [classe, true])),
       },
     }));
+
+    const presetRessources =
+      CLIENT_HORIZON_RESOURCE_PRESETS[type] ||
+      CLIENT_HORIZON_RESOURCE_PRESETS.general;
+    setPolitiqueHorizonsBrouillon((current) => ({
+      ressourcesPct: { ...presetRessources },
+      limites: Object.fromEntries(
+        CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
+          horizon.id,
+          Object.fromEntries(
+            nextClasses.map((classe) => [
+              classe,
+              current?.limites?.[horizon.id]?.[classe] ||
+                clientDefaultHorizonLimitForClass(classe, horizon.id),
+            ])
+          ),
+        ])
+      ),
+    }));
+
     setMessageValidationParametrage(
       `Liste proposée « ${preset.label} » chargée : ${nextClasses.length} classe(s), y compris vos classes détenues et personnalisées.`
     );
@@ -41734,6 +42553,36 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
   const validerParametrage = () => {
     setMessageValidationParametrage('');
+
+    const totalRessources = CLIENT_PLACEMENT_HORIZONS.reduce(
+      (somme, horizon) =>
+        somme +
+        Number(politiqueHorizonsBrouillon?.ressourcesPct?.[horizon.id] || 0),
+      0
+    );
+
+    if (Math.abs(totalRessources - 100) > 0.01) {
+      setMessageValidationParametrage(
+        `Impossible de valider : la répartition des ressources Court / Moyen / Long terme doit totaliser 100 % (actuellement ${totalRessources.toFixed(1)} %).`
+      );
+      return;
+    }
+
+    const incoherenceHorizon = CLIENT_PLACEMENT_HORIZONS.flatMap((horizon) =>
+      classesActifsParametrage.map((classe) => {
+        const borne = limiteHorizonBrouillon(horizon.id, classe);
+        return Number(borne?.min || 0) > Number(borne?.max || 0)
+          ? { horizon, classe }
+          : null;
+      })
+    ).find(Boolean);
+
+    if (incoherenceHorizon) {
+      setMessageValidationParametrage(
+        `Impossible de valider : pour ${incoherenceHorizon.classe}, le minimum ${incoherenceHorizon.horizon.label} est supérieur au maximum.`
+      );
+      return;
+    }
 
     const incoherence = classesActifsParametrage.find(
       (classe) =>
@@ -41765,6 +42614,48 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       nextMaximums[classe] = maximum;
     });
 
+    const nextPolitiqueHorizons = {
+      ressourcesPct: Object.fromEntries(
+        CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
+          horizon.id,
+          Math.max(
+            0,
+            Math.min(
+              100,
+              Number(
+                politiqueHorizonsBrouillon?.ressourcesPct?.[horizon.id] || 0
+              )
+            )
+          ),
+        ])
+      ),
+      limites: Object.fromEntries(
+        CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
+          horizon.id,
+          Object.fromEntries(
+            classesActifsParametrage.map((classe) => {
+              const borne = limiteHorizonBrouillon(horizon.id, classe);
+              const min = Math.max(
+                0,
+                Math.min(100, Number(borne?.min || 0))
+              );
+              const maxBrut = Math.max(
+                0,
+                Math.min(100, Number(borne?.max ?? 100))
+              );
+              return [
+                classe,
+                {
+                  min,
+                  max: Math.max(min, maxBrut),
+                },
+              ];
+            })
+          ),
+        ])
+      ),
+    };
+
     const nextCriteria = {
       pays: { ...(criteresBrouillon.pays || {}) },
       classesActifs: {
@@ -41793,6 +42684,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     ]);
     setMinimumsAllocation(nextMinimums);
     setLimitesAllocation(nextMaximums);
+    setPolitiqueHorizons(nextPolitiqueHorizons);
     setCriteresInvestissement(nextCriteria);
     clientPersistInstitutionType(typeInstitutionBrouillon);
     clientPersistCustomAssetClasses(
@@ -41800,13 +42692,14 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     );
     clientPersistAllocationMinimums(nextMinimums);
     clientPersistAllocationLimits(nextMaximums);
+    clientPersistHorizonPolicy(nextPolitiqueHorizons);
     clientPersistInvestmentCriteria(nextCriteria);
 
     setMessageValidationParametrage(
       `Paramétrage validé : profil ${(
         CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[typeInstitutionBrouillon] ||
         CLIENT_INSTITUTION_ASSET_CLASS_PRESETS.general
-      ).label}, ${classesActifsValidees.length} classe(s) d'actifs actives.`
+      ).label}, ${classesActifsValidees.length} classe(s) d'actifs actives, politique Court / Moyen / Long terme enregistrée.`
     );
 
     window.setTimeout(() => {
@@ -43223,6 +44116,153 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         )}
       </Card>
 
+      {conformitePolitiquePlacement.alerts.length > 0 && (
+        <Card
+          className="p-4"
+          style={{
+            borderColor:
+              conformitePolitiquePlacement.criticalCount > 0
+                ? '#E3A59D'
+                : '#E7C983',
+            background:
+              conformitePolitiquePlacement.criticalCount > 0
+                ? '#FFF8F6'
+                : '#FFFCF5',
+          }}
+        >
+          <div className="flex items-start justify-between gap-4 flex-wrap">
+            <div className="flex items-start gap-3">
+              <div
+                className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                style={{
+                  background:
+                    conformitePolitiquePlacement.criticalCount > 0
+                      ? '#FFF0ED'
+                      : '#FBF1DD',
+                  color:
+                    conformitePolitiquePlacement.criticalCount > 0
+                      ? C.coral
+                      : C.gold,
+                }}
+              >
+                <AlertTriangle size={18} />
+              </div>
+              <div>
+                <Eyebrow>Notification · politique de placement</Eyebrow>
+                <div className="text-sm font-bold" style={{ color: C.ink }}>
+                  {conformitePolitiquePlacement.alerts.length} écart(s) à examiner
+                  en Comité de placement
+                </div>
+                <div className="text-[10px] mt-1 max-w-4xl" style={{ color: C.sub }}>
+                  {conformitePolitiquePlacement.exceedanceCount} dépassement(s) ·{' '}
+                  {conformitePolitiquePlacement.shortfallCount} sous-allocation(s) ·
+                  montant indicatif de réajustement :{' '}
+                  <b style={{ color: C.ink }}>
+                    {fmt(Math.round(conformitePolitiquePlacement.totalCorrection))}{' '}
+                    {devise}
+                  </b>.
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => goClient('client-placement-committee')}
+              className="px-4 py-2 rounded-xl text-xs font-bold"
+              style={{
+                background: C.navy,
+                color: '#fff',
+              }}
+            >
+              Ouvrir le Comité de placement →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 mt-3">
+            {conformitePolitiquePlacement.alerts.slice(0, 3).map((alert) => (
+              <div
+                key={alert.id}
+                className="p-3 rounded-xl border"
+                style={{
+                  borderColor:
+                    alert.severity === 'critique' ? '#F1C5BF' : '#E7D9B7',
+                  background: '#fff',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <Badge tone={alert.severity === 'critique' ? 'coral' : 'gold'}>
+                    {alert.horizonLabel}
+                  </Badge>
+                  <span className="text-[9px] font-semibold" style={{ color: C.sub }}>
+                    {alert.type}
+                  </span>
+                </div>
+                <div className="text-[10px] font-bold mt-2" style={{ color: C.ink }}>
+                  {alert.classe}
+                </div>
+                <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                  {alert.message}
+                </div>
+                <div className="text-[10px] font-bold mt-2" style={{ color: C.coral, ...F_MONO }}>
+                  Correction ≈ {fmt(Math.round(alert.correctionAmount))} {devise}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <Eyebrow>Politique de placement · horizons de ressources</Eyebrow>
+            <div className="text-sm font-bold" style={{ color: C.ink }}>
+              Ressources Court / Moyen / Long terme
+            </div>
+            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+              Répartition active utilisée par le moteur d&apos;opportunités et le contrôle du mandat.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="text-[10px] font-semibold"
+            style={{ color: C.indigo }}
+            onClick={ouvrirParametrage}
+          >
+            Modifier la politique →
+          </button>
+        </div>
+        <div className="grid grid-cols-3 gap-3 mt-3">
+          {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
+            const pct = Number(
+              politiqueHorizonsNormalisee.ressourcesPct[horizon.id] || 0
+            );
+            return (
+              <div
+                key={horizon.id}
+                className="p-3 rounded-xl border"
+                style={{ borderColor: C.line, background: '#FAFBFD' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold" style={{ color: C.ink }}>
+                    {horizon.label}
+                  </span>
+                  <Badge tone={horizon.id === 'court' ? 'teal' : horizon.id === 'moyen' ? 'gold' : 'navy'}>
+                    {pct.toFixed(0)} %
+                  </Badge>
+                </div>
+                <div className="text-[9px] mt-1 font-semibold" style={{ color: C.gold }}>
+                  {horizon.plage}
+                </div>
+                <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                  ≈ {fmt(Math.round((patrimoine * pct) / 100))} {devise}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
       <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div
           className="p-5 flex items-start justify-between gap-4 flex-wrap"
@@ -43240,6 +44280,9 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
               restent visibles même lorsqu&apos;une classe dépasse sa limite : la limite
               détermine la capacité conforme, mais ne masque pas les pistes à analyser.
               Toute opportunité hors limite est signalée comme nécessitant un arbitrage.
+              Le moteur distingue désormais les ressources Court terme (0–12 mois),
+              Moyen terme (&gt;12 mois–5 ans) et Long terme (&gt;5 ans), et confronte
+              chaque piste aux limites propres de la poche correspondante.
             </div>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
@@ -43335,6 +44378,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                 <Th>Mobilisable maintenant</Th>
                 <Th>Avec prochaines tombées</Th>
                 <Th>Familles d&apos;opportunités</Th>
+                <Th>Limites par horizon</Th>
                 <Th>Lecture</Th>
                 <Th></Th>
               </tr>
@@ -43581,6 +44625,14 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                       <div className="flex gap-2 flex-wrap">
                         <Badge tone="navy">{opportunite.horizon}</Badge>
                         <Badge
+                          tone={opportunite.eligibleHorizon ? 'teal' : 'coral'}
+                          title={`Limite de la poche ${opportunite.horizonRessourceLabel} : ${Number(
+                            opportunite.limiteHorizonPct || 0
+                          ).toFixed(0)} %`}
+                        >
+                          Ressource : {opportunite.horizonRessourceLabel}
+                        </Badge>
+                        <Badge
                           tone={
                             /Très élevé|Élevé/.test(opportunite.risque)
                               ? 'coral'
@@ -43693,7 +44745,9 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                   Commencez par choisir votre profil institutionnel (Banque,
                   Assurance ou Caisse de retraite) pour obtenir une liste de classes
                   d&apos;actifs proposée, puis adaptez-la à votre mandat. Définissez les
-                  bornes minimum / maximum de chaque classe puis les univers autorisés.
+                  poches de ressources Court / Moyen / Long terme, leurs limites
+                  spécifiques par classe d&apos;actifs, puis les bornes globales du mandat
+                  et les univers autorisés.
                   Décocher un pays, une classe, un secteur ou une
                   devise déclenche une proposition de désinvestissement si vous y êtes
                   déjà exposé. Cliquez sur « Valider mon paramétrage » pour rendre ces
@@ -43878,12 +44932,235 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
               <div
                 className="p-5"
+                style={{ borderTop: `1px solid ${C.line}`, background: '#FBFCFE' }}
+              >
+                <div className="flex items-start justify-between gap-4 flex-wrap">
+                  <div>
+                    <div className="text-sm font-bold" style={{ color: C.ink }}>
+                      1. Politique de placement par horizon de ressources
+                    </div>
+                    <div className="text-[10px] mt-1 max-w-4xl" style={{ color: C.sub }}>
+                      Distinguez explicitement les ressources selon leur échéance de mobilisation.
+                      Les limites de cette section s&apos;appliquent à chaque poche temporelle
+                      et complètent les limites globales du mandat.
+                    </div>
+                  </div>
+                  <Badge
+                    tone={Math.abs(totalRessourcesHorizons - 100) < 0.01 ? 'teal' : 'coral'}
+                  >
+                    Ressources : {totalRessourcesHorizons.toFixed(0)} / 100 %
+                  </Badge>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 mt-4">
+                  {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
+                    const active = horizonParametrageActif === horizon.id;
+                    const pct = Number(
+                      politiqueHorizonsBrouillon?.ressourcesPct?.[horizon.id] || 0
+                    );
+                    return (
+                      <button
+                        key={horizon.id}
+                        type="button"
+                        onClick={() => setHorizonParametrageActif(horizon.id)}
+                        className="text-left rounded-2xl border p-4"
+                        style={{
+                          borderColor: active ? C.navy : C.line,
+                          background: active ? '#F2F5FA' : '#fff',
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-sm font-bold" style={{ color: C.ink }}>
+                              {horizon.label}
+                            </div>
+                            <div className="text-[10px] font-semibold mt-0.5" style={{ color: C.gold }}>
+                              {horizon.plage}
+                            </div>
+                          </div>
+                          <Badge tone={active ? 'navy' : 'slate'}>
+                            {pct.toFixed(0)} % ressources
+                          </Badge>
+                        </div>
+                        <div className="text-[9px] mt-2" style={{ color: C.sub }}>
+                          {horizon.description}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div
+                  className="mt-4 rounded-2xl border overflow-hidden"
+                  style={{ borderColor: C.line, background: '#fff' }}
+                >
+                  {CLIENT_PLACEMENT_HORIZONS.filter(
+                    (horizon) => horizon.id === horizonParametrageActif
+                  ).map((horizon) => (
+                    <div key={horizon.id}>
+                      <div
+                        className="p-4 flex items-center justify-between gap-4 flex-wrap"
+                        style={{ background: '#F7F9FD', borderBottom: `1px solid ${C.line}` }}
+                      >
+                        <div>
+                          <div className="text-xs font-bold" style={{ color: C.ink }}>
+                            {horizon.label} · {horizon.plage}
+                          </div>
+                          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                            Part des ressources affectée à cette poche et limites propres
+                            à chaque classe d&apos;actifs.
+                          </div>
+                        </div>
+                        <label className="flex items-center gap-2">
+                          <span className="text-[10px] font-semibold" style={{ color: C.sub }}>
+                            Part des ressources
+                          </span>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            value={
+                              politiqueHorizonsBrouillon?.ressourcesPct?.[
+                                horizon.id
+                              ] ?? 0
+                            }
+                            onChange={(event) =>
+                              mettreAJourRessourceHorizon(
+                                horizon.id,
+                                event.target.value
+                              )
+                            }
+                            className="w-20 px-3 py-2 rounded-xl border text-sm"
+                            style={{ borderColor: C.line }}
+                          />
+                          <span className="text-xs font-bold" style={{ color: C.sub }}>%</span>
+                        </label>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full" style={{ minWidth: 850 }}>
+                          <thead style={{ background: '#FCFCFD' }}>
+                            <tr>
+                              <Th>Classe d&apos;actifs</Th>
+                              <Th>Minimum {horizon.label}</Th>
+                              <Th>Maximum {horizon.label}</Th>
+                              <Th>Lecture de la poche</Th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {classesActifsParametrage.map((classe) => {
+                              const borne = limiteHorizonBrouillon(
+                                horizon.id,
+                                classe
+                              );
+                              const min = Number(borne?.min || 0);
+                              const max = Number(borne?.max ?? 100);
+                              const incoherent = min > max;
+                              return (
+                                <tr
+                                  key={`${horizon.id}-${classe}`}
+                                  style={{ borderTop: `1px solid ${C.line}` }}
+                                >
+                                  <Td className="font-semibold">{classe}</Td>
+                                  <Td>
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        max="100"
+                                        step="1"
+                                        value={borne?.min ?? 0}
+                                        onChange={(event) =>
+                                          mettreAJourLimiteHorizon(
+                                            horizon.id,
+                                            classe,
+                                            'min',
+                                            event.target.value
+                                          )
+                                        }
+                                        className="w-24 px-3 py-2 rounded-xl border text-sm"
+                                        style={{
+                                          borderColor: incoherent ? C.coral : C.line,
+                                        }}
+                                      />
+                                      <span className="text-xs" style={{ color: C.sub }}>%</span>
+                                    </div>
+                                  </Td>
+                                  <Td>
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        max="100"
+                                        step="1"
+                                        value={borne?.max ?? 100}
+                                        onChange={(event) =>
+                                          mettreAJourLimiteHorizon(
+                                            horizon.id,
+                                            classe,
+                                            'max',
+                                            event.target.value
+                                          )
+                                        }
+                                        className="w-24 px-3 py-2 rounded-xl border text-sm"
+                                        style={{
+                                          borderColor: incoherent ? C.coral : C.line,
+                                        }}
+                                      />
+                                      <span className="text-xs" style={{ color: C.sub }}>%</span>
+                                    </div>
+                                  </Td>
+                                  <Td>
+                                    <span
+                                      className="text-[10px] font-semibold"
+                                      style={{ color: incoherent ? C.coral : C.teal }}
+                                    >
+                                      {incoherent
+                                        ? 'Minimum supérieur au maximum'
+                                        : max === 0
+                                        ? `Classe interdite sur la poche ${horizon.label}`
+                                        : `${min}% ≤ poche ${horizon.label} ≤ ${max}%`}
+                                    </span>
+                                  </Td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div
+                  className="mt-3 p-3 rounded-xl text-[10px]"
+                  style={{
+                    background:
+                      Math.abs(totalRessourcesHorizons - 100) < 0.01
+                        ? '#EEF9F5'
+                        : '#FFF2F0',
+                    color:
+                      Math.abs(totalRessourcesHorizons - 100) < 0.01
+                        ? C.teal
+                        : C.coral,
+                  }}
+                >
+                  <b>Contrôle de cohérence :</b>{' '}
+                  Court + Moyen + Long terme doivent représenter exactement 100 %
+                  des ressources de placement. Les limites de classe sont calculées
+                  à l&apos;intérieur de chaque poche, pas sur le patrimoine total.
+                </div>
+              </div>
+
+              <div
+                className="p-5"
                 style={{ borderTop: `1px solid ${C.line}` }}
               >
                 <div className="flex items-center justify-between gap-3 flex-wrap">
                   <div>
                     <div className="text-sm font-bold" style={{ color: C.ink }}>
-                      1. Bornes par classe d&apos;actifs
+                      2. Bornes globales par classe d&apos;actifs
                     </div>
                     <div className="text-[10px] mt-1" style={{ color: C.sub }}>
                       Minimum = allocation plancher souhaitée. Maximum = plafond à ne
@@ -43990,7 +45267,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                 <div className="flex items-center justify-between gap-3 flex-wrap">
                   <div>
                     <div className="text-sm font-bold" style={{ color: C.ink }}>
-                      2. Critères d&apos;investissement
+                      3. Critères d&apos;investissement
                     </div>
                     <div className="text-[10px] mt-1 max-w-4xl" style={{ color: C.sub }}>
                       Cochez ce qui reste autorisé dans votre mandat. Une option
@@ -44204,8 +45481,11 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                   className="mt-4 p-3 rounded-xl text-[10px]"
                   style={{ background: '#F4F6FB', color: C.sub }}
                 >
-                  <b style={{ color: C.ink }}>Logique appliquée :</b> une exclusion
-                  pays / classe / secteur / devise produit une proposition de cession
+                  <b style={{ color: C.ink }}>Logique appliquée :</b> la politique
+                  combine désormais (1) la répartition des ressources entre Court,
+                  Moyen et Long terme, (2) les bornes propres à chaque poche,
+                  (3) les bornes globales du mandat et (4) les critères d&apos;éligibilité.
+                  Une exclusion pays / classe / secteur / devise produit une proposition de cession
                   pour les positions déjà détenues. Une exclusion de réinvestissement
                   ne force pas une vente : elle retire simplement la tombée concernée
                   de la liquidité future mobilisable.
@@ -44265,6 +45545,13 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                       ])
                     )
                   );
+                  setPolitiqueHorizonsBrouillon(
+                    clientBuildHorizonPolicyDefault(
+                      typeInstitutionBrouillon,
+                      classesReset
+                    )
+                  );
+                  setHorizonParametrageActif('court');
                   setCriteresBrouillon({
                     ...CLIENT_INVESTMENT_CRITERIA_DEFAULT,
                     classesActifs: Object.fromEntries(
@@ -44384,6 +45671,835 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
 
 
+/* ---------------- COMITÉ DE PLACEMENT — GESTION LIBRE ----------------
+ *
+ * Comité spécialisé dans le suivi de la politique de placement.
+ * Il reçoit les écarts globaux et Court / Moyen / Long terme, propose des
+ * réajustements chiffrés et conserve les décisions du comité.
+ */
+const CLIENT_PLACEMENT_COMMITTEE_STORAGE_KEY =
+  'opcvm-gsm-client-placement-committee-v1';
+
+const clientLoadPlacementCommittee = () => {
+  if (typeof window === 'undefined') {
+    return { decisions: {}, seances: [] };
+  }
+  try {
+    const saved = JSON.parse(
+      window.localStorage.getItem(
+        CLIENT_PLACEMENT_COMMITTEE_STORAGE_KEY
+      ) || '{}'
+    );
+    return {
+      decisions:
+        saved?.decisions && typeof saved.decisions === 'object'
+          ? saved.decisions
+          : {},
+      seances: Array.isArray(saved?.seances) ? saved.seances : [],
+    };
+  } catch {
+    return { decisions: {}, seances: [] };
+  }
+};
+
+const clientPersistPlacementCommittee = (payload) => {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CLIENT_PLACEMENT_COMMITTEE_STORAGE_KEY,
+      JSON.stringify(payload)
+    );
+  } catch {
+    // La maquette reste utilisable si le stockage local est indisponible.
+  }
+};
+
+function ClientPlacementCommittee({ goClient, devise }) {
+  const portefeuilles = clientGetPortfolios();
+  const [onglet, setOnglet] = useState('alertes');
+  const [stockage, setStockage] = useState(() =>
+    clientLoadPlacementCommittee()
+  );
+  const [message, setMessage] = useState('');
+  const [commentaireSeance, setCommentaireSeance] = useState('');
+  const [participants, setParticipants] = useState([
+    {
+      id: 'placement-p1',
+      nom: 'Président du comité',
+      fonction: 'Présidence',
+      present: true,
+    },
+    {
+      id: 'placement-p2',
+      nom: 'Direction financière',
+      fonction: 'Finance',
+      present: true,
+    },
+    {
+      id: 'placement-p3',
+      nom: 'Responsable des placements',
+      fonction: 'Placements',
+      present: true,
+    },
+    {
+      id: 'placement-p4',
+      nom: 'Actuariat / ALM',
+      fonction: 'ALM / engagements',
+      present: true,
+    },
+    {
+      id: 'placement-p5',
+      nom: 'Risques & conformité',
+      fonction: 'Contrôle',
+      present: false,
+    },
+  ]);
+
+  const conformite = clientBuildPlacementCompliance({
+    portefeuilles,
+    devise,
+  });
+
+  const presents = participants.filter((item) => item.present).length;
+  const quorumRequis = Math.floor(participants.length / 2) + 1;
+  const quorumAtteint = presents >= quorumRequis;
+
+  const persist = (next) => {
+    setStockage(next);
+    clientPersistPlacementCommittee(next);
+  };
+
+  const decisionDe = (proposal) =>
+    stockage.decisions?.[proposal.id] || {
+      statut: 'À décider',
+      commentaire: '',
+    };
+
+  const statuer = (proposal, statut) => {
+    if (!quorumAtteint) {
+      setMessage(
+        "Le quorum n'est pas atteint : aucune décision du Comité de placement ne peut être enregistrée."
+      );
+      return;
+    }
+
+    persist({
+      ...stockage,
+      decisions: {
+        ...(stockage.decisions || {}),
+        [proposal.id]: {
+          ...(stockage.decisions?.[proposal.id] || {}),
+          statut,
+          statueLe: new Date().toISOString(),
+          montant: proposal.montant,
+          classe: proposal.classe,
+          horizonLabel: proposal.horizonLabel,
+        },
+      },
+    });
+    setMessage(`${proposal.id} : décision « ${statut} » enregistrée.`);
+  };
+
+  const commenterDecision = (proposal, commentaire) => {
+    persist({
+      ...stockage,
+      decisions: {
+        ...(stockage.decisions || {}),
+        [proposal.id]: {
+          ...(stockage.decisions?.[proposal.id] || {
+            statut: 'À décider',
+          }),
+          commentaire,
+        },
+      },
+    });
+  };
+
+  const envoyerVersSimulation = (proposal) => {
+    goClient('client-investment-simulation', {
+      source: 'placement-committee',
+      committeeDecisionId: proposal.id,
+      classeActif:
+        proposal.classe === 'Ensemble de la poche'
+          ? undefined
+          : proposal.classe,
+      sens: proposal.sens,
+      montantIndicatif: Number(proposal.montant || 0),
+      devise: proposal.devise,
+      horizonPlacement: proposal.horizon,
+      justification: proposal.justification,
+    });
+  };
+
+  const genererPv = () => {
+    if (!quorumAtteint) {
+      setMessage(
+        "Le PV ne peut pas être généré : le quorum n'est pas atteint."
+      );
+      setOnglet('seance');
+      return;
+    }
+
+    const decisionsRows = conformite.proposals
+      .map((proposal) => {
+        const decision = decisionDe(proposal);
+        return `
+          <tr>
+            <td>${proposal.id}</td>
+            <td>${proposal.horizonLabel}</td>
+            <td>${proposal.classe}</td>
+            <td>${proposal.action}</td>
+            <td>${fmt(Math.round(proposal.montant))} ${proposal.devise}</td>
+            <td>${decision.statut}</td>
+            <td>${String(decision.commentaire || '').replace(/</g, '&lt;')}</td>
+          </tr>`;
+      })
+      .join('');
+
+    const alertRows = conformite.alerts
+      .map(
+        (alert) => `
+          <tr>
+            <td>${alert.scope}</td>
+            <td>${alert.horizonLabel}</td>
+            <td>${alert.classe}</td>
+            <td>${alert.currentPct.toFixed(1)}%</td>
+            <td>${alert.minPct.toFixed(1)}% / ${alert.maxPct.toFixed(1)}%</td>
+            <td>${fmt(Math.round(alert.correctionAmount))} ${devise}</td>
+          </tr>`
+      )
+      .join('');
+
+    const date = new Date().toISOString().slice(0, 10);
+    const contenu = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>PV Comité de placement</title>
+<style>
+body{font-family:Arial,sans-serif;color:#101827;font-size:11pt;line-height:1.4}
+h1{color:#0F1B33} h2{color:#0F1B33;margin-top:24px}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{border:1px solid #D8DDE6;padding:7px;text-align:left}
+th{background:#F1F4F8}
+.note{background:#FBF7EE;padding:10px;border:1px solid #E7D9B7}
+</style>
+</head>
+<body>
+<h1>Procès-verbal — Comité de placement</h1>
+<p><b>Date :</b> ${date}</p>
+<p><b>Quorum :</b> ${presents}/${participants.length} — ${
+      quorumAtteint ? 'atteint' : 'non atteint'
+    }</p>
+
+<h2>1. Situation de conformité</h2>
+<p>${conformite.alerts.length} écart(s) identifié(s), dont ${
+      conformite.criticalCount
+    } critique(s).</p>
+<table>
+<tr><th>Périmètre</th><th>Horizon</th><th>Classe</th><th>Situation</th><th>Bornes</th><th>Correction indicative</th></tr>
+${alertRows}
+</table>
+
+<h2>2. Réajustements et décisions</h2>
+<table>
+<tr><th>Référence</th><th>Horizon</th><th>Classe</th><th>Action</th><th>Montant</th><th>Décision</th><th>Commentaire</th></tr>
+${decisionsRows}
+</table>
+
+<h2>3. Observations de séance</h2>
+<p>${String(commentaireSeance || 'Aucune observation générale.').replace(
+      /</g,
+      '&lt;'
+    )}</p>
+
+<p class="note"><b>Important :</b> le Comité de placement statue sur les réajustements de politique. Le PV ne transmet aucun ordre automatiquement. Les décisions adoptées doivent être simulées puis suivre les contrôles et validations applicables.</p>
+</body>
+</html>`;
+
+    exportDownloadBlob(
+      new Blob(['\ufeff', contenu], {
+        type: 'application/msword;charset=utf-8',
+      }),
+      `PV-comite-placement-${date}.doc`
+    );
+
+    const archive = {
+      id: `placement-session-${Date.now()}`,
+      date,
+      presents,
+      quorumAtteint,
+      alertes: conformite.alerts,
+      propositions: conformite.proposals,
+      decisions: { ...(stockage.decisions || {}) },
+      commentaire: commentaireSeance,
+    };
+
+    persist({
+      ...stockage,
+      seances: [
+        archive,
+        ...(stockage.seances || []),
+      ].slice(0, 30),
+    });
+
+    setMessage('PV du Comité de placement généré et séance archivée.');
+    setOnglet('historique');
+  };
+
+  const tabs = [
+    ['alertes', 'Alertes & dépassements'],
+    ['reajustements', 'Réajustements proposés'],
+    ['seance', 'Séance & décisions'],
+    ['historique', 'Historique & PV'],
+  ];
+
+  const totalDecide = conformite.proposals.filter(
+    (proposal) => decisionDe(proposal).statut !== 'À décider'
+  ).length;
+
+  return (
+    <div className="space-y-5">
+      <ClientBreadcrumb
+        items={['Espace Client', 'Gestion libre', 'Comité de placement']}
+      />
+
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <Eyebrow>Gestion libre · politique de placement</Eyebrow>
+          <h2
+            className="text-xl font-bold"
+            style={{ ...F_DISPLAY, color: C.ink }}
+          >
+            Comité de placement
+          </h2>
+          <div className="text-xs mt-1 max-w-4xl" style={{ color: C.sub }}>
+            Le comité examine les écarts entre le portefeuille réel et la
+            politique de placement, distingue les contraintes globales et les
+            poches Court / Moyen / Long terme, puis statue sur les
+            réajustements proposés.
+          </div>
+        </div>
+
+        <div className="flex gap-2 flex-wrap">
+          <Badge tone={conformite.alerts.length ? 'coral' : 'teal'}>
+            {conformite.alerts.length
+              ? `${conformite.alerts.length} écart(s)`
+              : 'Politique conforme'}
+          </Badge>
+          <Badge tone="navy">
+            {totalDecide}/{conformite.proposals.length} décision(s)
+          </Badge>
+        </div>
+      </div>
+
+      {message && (
+        <div
+          className="p-3 rounded-xl text-xs font-semibold"
+          style={{ background: '#EEF2F8', color: C.navy }}
+        >
+          {message}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+        <Card className="p-4">
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+            Écarts détectés
+          </div>
+          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>
+            {conformite.alerts.length}
+          </div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            global + horizons de ressources
+          </div>
+        </Card>
+        <Card className="p-4" style={{ borderColor: '#F1C5BF' }}>
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+            Dépassements
+          </div>
+          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.coral }}>
+            {conformite.exceedanceCount}
+          </div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            plafonds ou poches dépassés
+          </div>
+        </Card>
+        <Card className="p-4" style={{ borderColor: '#E7D9B7' }}>
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+            Sous-allocations
+          </div>
+          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.gold }}>
+            {conformite.shortfallCount}
+          </div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            minimums ou poches à renforcer
+          </div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+            Corrections indicatives
+          </div>
+          <div className="text-sm font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>
+            {fmt(Math.round(conformite.totalCorrection))} {devise}
+          </div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            base de travail du comité
+          </div>
+        </Card>
+      </div>
+
+      <Card className="p-0 overflow-hidden">
+        <div
+          className="flex gap-1 p-2 border-b overflow-x-auto"
+          style={{ borderColor: C.line, background: '#FAFBFD' }}
+        >
+          {tabs.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setOnglet(id)}
+              className="px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap"
+              style={{
+                background: onglet === id ? C.navy : 'transparent',
+                color: onglet === id ? '#fff' : C.sub,
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {onglet === 'alertes' && (
+          <div className="p-4 md:p-5 space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              {conformite.horizonSummary.map((horizon) => {
+                const over = horizon.gapAmount > 0;
+                const aligned = Math.abs(horizon.gapPct) < 0.5;
+                return (
+                  <div
+                    key={horizon.id}
+                    className="p-4 rounded-2xl border"
+                    style={{
+                      borderColor: aligned
+                        ? '#BFE6D9'
+                        : over
+                        ? '#F1C5BF'
+                        : '#E7D9B7',
+                      background: aligned
+                        ? '#F2FBF7'
+                        : over
+                        ? '#FFF8F6'
+                        : '#FFFCF5',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-bold" style={{ color: C.ink }}>
+                          {horizon.label}
+                        </div>
+                        <div className="text-[9px]" style={{ color: C.gold }}>
+                          {horizon.plage}
+                        </div>
+                      </div>
+                      <Badge tone={aligned ? 'teal' : over ? 'coral' : 'gold'}>
+                        {aligned
+                          ? 'Alignée'
+                          : over
+                          ? 'Au-dessus'
+                          : 'En-dessous'}
+                      </Badge>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 mt-3 text-[10px]">
+                      <div>
+                        <span style={{ color: C.sub }}>Politique</span>
+                        <div className="font-bold" style={{ color: C.ink }}>
+                          {horizon.resourcePct.toFixed(1)} %
+                        </div>
+                      </div>
+                      <div>
+                        <span style={{ color: C.sub }}>Réel</span>
+                        <div className="font-bold" style={{ color: C.ink }}>
+                          {horizon.actualPct.toFixed(1)} %
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-[10px] mt-2" style={{ color: C.sub }}>
+                      Écart : {horizon.gapPct >= 0 ? '+' : ''}
+                      {horizon.gapPct.toFixed(1)} pt(s) ·{' '}
+                      {fmt(Math.round(Math.abs(horizon.gapAmount)))} {devise}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {conformite.alerts.length ? (
+              <div className="overflow-x-auto border rounded-2xl" style={{ borderColor: C.line }}>
+                <table className="w-full" style={{ minWidth: 1180 }}>
+                  <thead style={{ background: '#FAFBFD' }}>
+                    <tr>
+                      <Th>Priorité</Th>
+                      <Th>Périmètre</Th>
+                      <Th>Horizon</Th>
+                      <Th>Classe</Th>
+                      <Th>Situation</Th>
+                      <Th>Minimum</Th>
+                      <Th>Maximum</Th>
+                      <Th>Correction indicative</Th>
+                      <Th>Lecture</Th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {conformite.alerts.map((alert) => (
+                      <tr key={alert.id} style={{ borderTop: `1px solid ${C.line}` }}>
+                        <Td>
+                          <Badge tone={alert.severity === 'critique' ? 'coral' : 'gold'}>
+                            {alert.severity === 'critique' ? 'Haute' : 'Normale'}
+                          </Badge>
+                        </Td>
+                        <Td>{alert.scope}</Td>
+                        <Td>
+                          <div className="font-semibold">{alert.horizonLabel}</div>
+                          {alert.plage && (
+                            <div className="text-[9px]" style={{ color: C.sub }}>
+                              {alert.plage}
+                            </div>
+                          )}
+                        </Td>
+                        <Td className="font-semibold">{alert.classe}</Td>
+                        <Td mono>{alert.currentPct.toFixed(1)} %</Td>
+                        <Td mono>{alert.minPct.toFixed(1)} %</Td>
+                        <Td mono>{alert.maxPct.toFixed(1)} %</Td>
+                        <Td mono>
+                          {fmt(Math.round(alert.correctionAmount))} {devise}
+                        </Td>
+                        <Td>
+                          <div className="text-[10px] max-w-sm" style={{ color: C.sub }}>
+                            {alert.message}
+                          </div>
+                        </Td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div
+                className="p-8 text-center rounded-2xl border text-sm"
+                style={{ borderColor: '#BFE6D9', background: '#F2FBF7', color: C.teal }}
+              >
+                Aucun dépassement ni sous-allocation significative n&apos;est détecté.
+              </div>
+            )}
+          </div>
+        )}
+
+        {onglet === 'reajustements' && (
+          <div className="p-4 md:p-5 space-y-3">
+            <div>
+              <Eyebrow>Propositions automatiques</Eyebrow>
+              <div className="text-sm font-bold" style={{ color: C.ink }}>
+                Réajustements à soumettre au comité
+              </div>
+              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                Les montants proposés correspondent aux écarts nécessaires pour
+                revenir à la borne ou à la taille de poche définie. Ils ne sont
+                jamais exécutés automatiquement.
+              </div>
+            </div>
+
+            {conformite.proposals.map((proposal) => {
+              const decision = decisionDe(proposal);
+              return (
+                <Card key={proposal.id} className="p-4">
+                  <div className="flex items-start justify-between gap-4 flex-wrap">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge tone={proposal.priorite === 'Haute' ? 'coral' : 'gold'}>
+                          {proposal.priorite}
+                        </Badge>
+                        <Badge tone="navy">{proposal.horizonLabel}</Badge>
+                        <span className="text-[10px] font-semibold" style={{ color: C.sub }}>
+                          {proposal.scope}
+                        </span>
+                      </div>
+                      <div className="text-sm font-bold mt-2" style={{ color: C.ink }}>
+                        {proposal.action} · {proposal.classe}
+                      </div>
+                      <div className="text-[10px] mt-1 max-w-3xl" style={{ color: C.sub }}>
+                        {proposal.justification}
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <div className="text-[9px]" style={{ color: C.sub }}>
+                        Montant indicatif
+                      </div>
+                      <div className="text-sm font-bold" style={{ color: C.ink, ...F_MONO }}>
+                        {fmt(Math.round(proposal.montant))} {proposal.devise}
+                      </div>
+                      <Badge
+                        tone={
+                          decision.statut === 'Adoptée'
+                            ? 'teal'
+                            : decision.statut === 'Rejetée'
+                            ? 'coral'
+                            : decision.statut === 'Ajournée'
+                            ? 'gold'
+                            : 'slate'
+                        }
+                      >
+                        {decision.statut}
+                      </Badge>
+                    </div>
+                  </div>
+
+                  <div
+                    className="mt-3 p-3 rounded-xl text-[10px]"
+                    style={{ background: '#F7F9FD', color: C.sub }}
+                  >
+                    <b style={{ color: C.ink }}>Cible indicative :</b>{' '}
+                    {proposal.cible}
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        )}
+
+        {onglet === 'seance' && (
+          <div className="p-4 md:p-5 space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <Card className="p-4 lg:col-span-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <Eyebrow>Présences</Eyebrow>
+                    <div className="text-sm font-bold" style={{ color: C.ink }}>
+                      Quorum du Comité de placement
+                    </div>
+                  </div>
+                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                    {presents}/{participants.length}
+                  </Badge>
+                </div>
+
+                <div className="space-y-2 mt-3">
+                  {participants.map((participant) => (
+                    <label
+                      key={participant.id}
+                      className="flex items-center gap-3 p-3 rounded-xl border"
+                      style={{
+                        borderColor: participant.present ? '#BFE6D9' : C.line,
+                        background: participant.present ? '#F2FBF7' : '#fff',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={participant.present}
+                        onChange={() =>
+                          setParticipants((current) =>
+                            current.map((item) =>
+                              item.id === participant.id
+                                ? { ...item, present: !item.present }
+                                : item
+                            )
+                          )
+                        }
+                      />
+                      <div>
+                        <div className="text-xs font-semibold" style={{ color: C.ink }}>
+                          {participant.nom}
+                        </div>
+                        <div className="text-[9px]" style={{ color: C.sub }}>
+                          {participant.fonction}
+                        </div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              </Card>
+
+              <Card className="p-4 lg:col-span-2">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div>
+                    <Eyebrow>Décisions de réajustement</Eyebrow>
+                    <div className="text-sm font-bold" style={{ color: C.ink }}>
+                      Statuer sur les propositions
+                    </div>
+                    <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                      Le comité peut adopter, rejeter ou ajourner chaque mesure.
+                    </div>
+                  </div>
+                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                    {quorumAtteint ? 'Quorum atteint' : 'Quorum requis'}
+                  </Badge>
+                </div>
+
+                <div className="space-y-3 mt-4">
+                  {conformite.proposals.map((proposal) => {
+                    const decision = decisionDe(proposal);
+                    return (
+                      <div
+                        key={proposal.id}
+                        className="p-3 rounded-xl border"
+                        style={{ borderColor: C.line }}
+                      >
+                        <div className="flex items-start justify-between gap-3 flex-wrap">
+                          <div>
+                            <div className="text-xs font-bold" style={{ color: C.ink }}>
+                              {proposal.id} · {proposal.action} · {proposal.classe}
+                            </div>
+                            <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                              {proposal.horizonLabel} · {fmt(Math.round(proposal.montant))}{' '}
+                              {proposal.devise}
+                            </div>
+                          </div>
+
+                          <div className="flex gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              disabled={!quorumAtteint}
+                              onClick={() => statuer(proposal, 'Adoptée')}
+                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                              style={{ background: '#E4F5EF', color: C.teal }}
+                            >
+                              Adopter
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!quorumAtteint}
+                              onClick={() => statuer(proposal, 'Rejetée')}
+                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                              style={{ background: '#FFF0ED', color: C.coral }}
+                            >
+                              Rejeter
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!quorumAtteint}
+                              onClick={() => statuer(proposal, 'Ajournée')}
+                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                              style={{ background: '#FBF1DD', color: '#8A6A16' }}
+                            >
+                              Ajourner
+                            </button>
+                          </div>
+                        </div>
+
+                        <textarea
+                          rows={2}
+                          value={decision.commentaire || ''}
+                          onChange={(event) =>
+                            commenterDecision(proposal, event.target.value)
+                          }
+                          placeholder="Motivation, condition, échéance, responsable..."
+                          className="w-full mt-2 px-3 py-2 rounded-xl border text-xs"
+                          style={{ borderColor: C.line }}
+                        />
+
+                        {decision.statut === 'Adoptée' && (
+                          <button
+                            type="button"
+                            onClick={() => envoyerVersSimulation(proposal)}
+                            className="mt-2 text-[10px] font-bold"
+                            style={{ color: C.indigo }}
+                          >
+                            Simuler le réajustement adopté →
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </Card>
+            </div>
+
+            <Card className="p-4">
+              <label>
+                <span className="block text-[10px] font-semibold mb-1" style={{ color: C.sub }}>
+                  Observations générales du comité
+                </span>
+                <textarea
+                  rows={4}
+                  value={commentaireSeance}
+                  onChange={(event) => setCommentaireSeance(event.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border text-xs"
+                  style={{ borderColor: C.line }}
+                  placeholder="Synthèse des arbitrages, conditions, calendrier de mise en conformité..."
+                />
+              </label>
+
+              <div className="flex justify-end mt-3">
+                <Btn onClick={genererPv}>Générer le PV du Comité de placement</Btn>
+              </div>
+            </Card>
+          </div>
+        )}
+
+        {onglet === 'historique' && (
+          <div className="p-4 md:p-5 space-y-3">
+            <div>
+              <Eyebrow>Traçabilité</Eyebrow>
+              <div className="text-sm font-bold" style={{ color: C.ink }}>
+                Historique des Comités de placement
+              </div>
+            </div>
+
+            {(stockage.seances || []).length === 0 ? (
+              <div
+                className="p-8 rounded-xl text-center text-xs"
+                style={{ background: '#FAFAFC', color: C.sub }}
+              >
+                Aucun PV de Comité de placement archivé.
+              </div>
+            ) : (
+              (stockage.seances || []).map((archive) => {
+                const nbAdoptees = Object.values(
+                  archive.decisions || {}
+                ).filter((decision) => decision?.statut === 'Adoptée').length;
+                return (
+                  <Card key={archive.id} className="p-4">
+                    <div className="flex items-start justify-between gap-4 flex-wrap">
+                      <div>
+                        <div className="text-sm font-bold" style={{ color: C.ink }}>
+                          Comité de placement · {archive.date}
+                        </div>
+                        <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                          {archive.presents} présent(s) ·{' '}
+                          {archive.alertes?.length || 0} écart(s) examinés
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <Badge tone={archive.quorumAtteint ? 'teal' : 'coral'}>
+                          {archive.quorumAtteint ? 'Quorum atteint' : 'Quorum non atteint'}
+                        </Badge>
+                        <Badge tone="navy">{nbAdoptees} décision(s) adoptée(s)</Badge>
+                      </div>
+                    </div>
+                  </Card>
+                );
+              })
+            )}
+          </div>
+        )}
+      </Card>
+
+      <div
+        className="p-3 rounded-xl text-[10px]"
+        style={{ background: '#FBF7EE', color: C.sub }}
+      >
+        <b style={{ color: C.ink }}>Rôle du Comité de placement :</b>{' '}
+        constater les écarts de politique, examiner les corrections proposées,
+        statuer sur les réallocations et organiser le retour en conformité.
+        Il ne remplace pas le Comité d&apos;investissement, qui reste centré sur
+        les décisions d&apos;investissement et le choix des opportunités.
+      </div>
+    </div>
+  );
+}
+
+
 /* ---------------- COMITÉ D'INVESTISSEMENT — GESTION LIBRE ----------------
  *
  * Espace de gouvernance de l'institutionnel.
@@ -44463,6 +46579,11 @@ function ClientInvestmentCommittee({ goClient, devise, orders = [] }) {
       duree: 10,
       nature: 'gouvernance',
       statut: 'À traiter',
+      rapporteur: 'Secrétaire / Rapporteur',
+      messages: [],
+      modificationsOrdreDuJour: [],
+      ordreDuJourAdopte: false,
+      votes: {},
       compteRendu: '',
       conclusion: '',
       demarreAt: null,
@@ -44522,6 +46643,16 @@ function ClientInvestmentCommittee({ goClient, devise, orders = [] }) {
 
   const [pointOuvert, setPointOuvert] = useState('agenda-1');
   const [horlogeSeance, setHorlogeSeance] = useState(Date.now());
+  const [auteurChatOrdreDuJour, setAuteurChatOrdreDuJour] = useState('p1');
+  const [messageChatOrdreDuJour, setMessageChatOrdreDuJour] = useState('');
+  const [propositionModificationOrdreDuJour, setPropositionModificationOrdreDuJour] =
+    useState({
+      type: 'ajout',
+      pointId: '',
+      titre: '',
+      duree: 15,
+      justification: '',
+    });
 
   const [proposition, setProposition] = useState({
     action: 'Investir',
@@ -44671,6 +46802,271 @@ function ClientInvestmentCommittee({ goClient, devise, orders = [] }) {
     );
   };
 
+  const envoyerMessageOrdreDuJour = () => {
+    const contenu = String(messageChatOrdreDuJour || '').trim();
+    if (!contenu) return;
+
+    const auteur =
+      participants.find((participant) => participant.id === auteurChatOrdreDuJour) ||
+      participants.find((participant) => participant.present);
+
+    if (!auteur?.present) {
+      setMessage(
+        "Seuls les membres présents peuvent intervenir dans la discussion de l'ordre du jour."
+      );
+      return;
+    }
+
+    const nouveauMessage = {
+      id: `chat-odj-${Date.now()}`,
+      auteurId: auteur.id,
+      auteur: auteur.nom,
+      fonction: auteur.fonction,
+      texte: contenu,
+      creeAt: new Date().toISOString(),
+    };
+
+    setAgenda((current) =>
+      current.map((point) =>
+        point.id === 'agenda-1'
+          ? {
+              ...point,
+              messages: [...(point.messages || []), nouveauMessage],
+            }
+          : point
+      )
+    );
+    setMessageChatOrdreDuJour('');
+  };
+
+  const proposerModificationOrdreDuJour = () => {
+    const proposition = propositionModificationOrdreDuJour;
+    const auteur =
+      participants.find((participant) => participant.id === auteurChatOrdreDuJour) ||
+      participants.find((participant) => participant.present);
+
+    if (!auteur?.present) {
+      setMessage(
+        "Seuls les membres présents peuvent proposer une modification de l'ordre du jour."
+      );
+      return;
+    }
+
+    if (proposition.type !== 'suppression' && !String(proposition.titre || '').trim()) {
+      setMessage("Renseignez l'intitulé proposé.");
+      return;
+    }
+
+    if (
+      ['modification', 'suppression'].includes(proposition.type) &&
+      !proposition.pointId
+    ) {
+      setMessage("Sélectionnez le point concerné par la modification.");
+      return;
+    }
+
+    if (proposition.pointId === 'agenda-1') {
+      setMessage(
+        "Le point de validation du quorum et d'adoption de l'ordre du jour ne peut pas être supprimé ou remplacé."
+      );
+      return;
+    }
+
+    const nouvelleProposition = {
+      id: `modif-odj-${Date.now()}`,
+      auteurId: auteur.id,
+      auteur: auteur.nom,
+      fonction: auteur.fonction,
+      type: proposition.type,
+      pointId: proposition.pointId || null,
+      titre: String(proposition.titre || '').trim(),
+      duree: Math.max(5, Number(proposition.duree || 15)),
+      justification: String(proposition.justification || '').trim(),
+      statut: 'Proposée',
+      creeAt: new Date().toISOString(),
+    };
+
+    setAgenda((current) =>
+      current.map((point) =>
+        point.id === 'agenda-1'
+          ? {
+              ...point,
+              modificationsOrdreDuJour: [
+                ...(point.modificationsOrdreDuJour || []),
+                nouvelleProposition,
+              ],
+            }
+          : point
+      )
+    );
+
+    setPropositionModificationOrdreDuJour({
+      type: 'ajout',
+      pointId: '',
+      titre: '',
+      duree: 15,
+      justification: '',
+    });
+    setMessage("Proposition de modification ajoutée à la discussion.");
+  };
+
+  const statuerModificationOrdreDuJour = (idProposition, decision) => {
+    const pointGouvernance = agenda.find((point) => point.id === 'agenda-1');
+    const proposition = (pointGouvernance?.modificationsOrdreDuJour || []).find(
+      (item) => item.id === idProposition
+    );
+    if (!proposition) return;
+
+    if (decision === 'Acceptée') {
+      if (proposition.type === 'ajout') {
+        const id = `agenda-${Date.now()}`;
+        setAgenda((current) => [
+          ...current.map((point) =>
+            point.id === 'agenda-1'
+              ? {
+                  ...point,
+                  modificationsOrdreDuJour: (
+                    point.modificationsOrdreDuJour || []
+                  ).map((item) =>
+                    item.id === idProposition
+                      ? { ...item, statut: 'Acceptée', appliqueeAt: new Date().toISOString() }
+                      : item
+                  ),
+                }
+              : point
+          ),
+          {
+            id,
+            titre: proposition.titre,
+            duree: proposition.duree,
+            nature: 'analyse',
+            statut: 'À traiter',
+            rapporteur: seance.rapporteur || '',
+            documentsAssocies: [],
+            propositionIds: [],
+            votes: {},
+            compteRendu: '',
+            conclusion: '',
+            demarreAt: null,
+            termineAt: null,
+          },
+        ]);
+      } else if (proposition.type === 'modification') {
+        setAgenda((current) =>
+          current.map((point) => {
+            if (point.id === proposition.pointId) {
+              return {
+                ...point,
+                titre: proposition.titre || point.titre,
+                duree: proposition.duree || point.duree,
+              };
+            }
+            if (point.id === 'agenda-1') {
+              return {
+                ...point,
+                modificationsOrdreDuJour: (
+                  point.modificationsOrdreDuJour || []
+                ).map((item) =>
+                  item.id === idProposition
+                    ? { ...item, statut: 'Acceptée', appliqueeAt: new Date().toISOString() }
+                    : item
+                ),
+              };
+            }
+            return point;
+          })
+        );
+      } else if (proposition.type === 'suppression') {
+        setAgenda((current) =>
+          current
+            .filter((point) => point.id !== proposition.pointId)
+            .map((point) =>
+              point.id === 'agenda-1'
+                ? {
+                    ...point,
+                    modificationsOrdreDuJour: (
+                      point.modificationsOrdreDuJour || []
+                    ).map((item) =>
+                      item.id === idProposition
+                        ? { ...item, statut: 'Acceptée', appliqueeAt: new Date().toISOString() }
+                        : item
+                    ),
+                  }
+                : point
+            )
+        );
+      }
+    } else {
+      setAgenda((current) =>
+        current.map((point) =>
+          point.id === 'agenda-1'
+            ? {
+                ...point,
+                modificationsOrdreDuJour: (
+                  point.modificationsOrdreDuJour || []
+                ).map((item) =>
+                  item.id === idProposition
+                    ? { ...item, statut: 'Rejetée', statueeAt: new Date().toISOString() }
+                    : item
+                ),
+              }
+            : point
+        )
+      );
+    }
+  };
+
+  const adopterOrdreDuJour = () => {
+    const point = agenda.find((item) => item.id === 'agenda-1');
+    if (!point?.demarreAt) {
+      setMessage("Démarrez d'abord le point de validation du quorum.");
+      return;
+    }
+    if (!quorumAtteint) {
+      setMessage("Le quorum doit être atteint pour adopter l'ordre du jour.");
+      return;
+    }
+
+    const propositionsEnAttente = (point.modificationsOrdreDuJour || []).filter(
+      (item) => item.statut === 'Proposée'
+    );
+    if (propositionsEnAttente.length > 0) {
+      setMessage(
+        `Statuez d'abord sur ${propositionsEnAttente.length} proposition(s) de modification en attente.`
+      );
+      return;
+    }
+
+    const messages = point.messages || [];
+    const modifications = point.modificationsOrdreDuJour || [];
+    const resumeDiscussion = [
+      `${presents} membre(s) présent(s) sur ${participants.length}.`,
+      messages.length
+        ? `${messages.length} message(s) échangé(s) pendant la discussion.`
+        : 'Aucune observation formulée dans le chat.',
+      modifications.length
+        ? `${modifications.filter((item) => item.statut === 'Acceptée').length} modification(s) acceptée(s) et ${modifications.filter((item) => item.statut === 'Rejetée').length} rejetée(s).`
+        : "Aucune modification de l'ordre du jour proposée.",
+    ].join(' ');
+
+    setAgenda((current) =>
+      current.map((item) =>
+        item.id === 'agenda-1'
+          ? {
+              ...item,
+              ordreDuJourAdopte: true,
+              compteRendu: resumeDiscussion,
+              conclusion:
+                "Quorum constaté. L'ordre du jour, après prise en compte des modifications acceptées, est adopté par le comité.",
+              statut: 'Traité',
+              termineAt: new Date().toISOString(),
+            }
+          : item
+      )
+    );
+    setMessage("Quorum validé et ordre du jour adopté.");
+  };
+
   const persist = (next) => {
     setStockage(next);
     clientPersistInvestmentCommittee(next);
@@ -44716,6 +47112,12 @@ function ClientInvestmentCommittee({ goClient, devise, orders = [] }) {
   };
 
   const supprimerPointAgenda = (id) => {
+    if (id === 'agenda-1') {
+      setMessage(
+        "Le point de validation du quorum et d'adoption de l'ordre du jour est obligatoire."
+      );
+      return;
+    }
     setAgenda((current) =>
       current.filter((point) => point.id !== id)
     );
@@ -44723,6 +47125,17 @@ function ClientInvestmentCommittee({ goClient, devise, orders = [] }) {
 
   const demarrerPoint = (id) => {
     setPointOuvert(id);
+
+    if (id !== 'agenda-1') {
+      const ouverture = agenda.find((point) => point.id === 'agenda-1');
+      if (!ouverture?.ordreDuJourAdopte) {
+        setMessage(
+          "L'ordre du jour doit être adopté au point 1 avant de démarrer les autres sujets."
+        );
+        return;
+      }
+    }
+
     if (pointEnCours && pointEnCours.id !== id) {
       setMessage(
         `Terminez d'abord le point en cours « ${pointEnCours.titre} ».`
@@ -44967,6 +47380,11 @@ function ClientInvestmentCommittee({ goClient, devise, orders = [] }) {
             <p><b>Horaire prévu :</b> ${htmlEscape(point.debut)}–${htmlEscape(point.fin)} · <b>Durée :</b> ${htmlEscape(point.duree)} min · <b>Rapporteur :</b> ${htmlEscape(point.rapporteur || seance.rapporteur || '—')}</p>
             <p><b>Nature :</b> ${htmlEscape(point.nature)} · <b>Statut :</b> ${htmlEscape(point.statut)}</p>
             <p><b>Vote du point :</b> ${vote.pour} pour / ${vote.contre} contre / ${vote.abstention} abstention — <b>${htmlEscape(vote.resultat)}</b></p>
+            ${
+              point.id === 'agenda-1'
+                ? `<p><b>Discussion de l'ordre du jour :</b> ${(point.messages || []).length} message(s) · ${(point.modificationsOrdreDuJour || []).filter((item) => item.statut === 'Acceptée').length} modification(s) acceptée(s) · ${(point.modificationsOrdreDuJour || []).filter((item) => item.statut === 'Rejetée').length} rejetée(s).</p>`
+                : ''
+            }
             <p><b>Compte rendu :</b><br/>${htmlEscape(point.compteRendu || 'Aucun commentaire complémentaire.').replace(/\n/g, '<br/>')}</p>
             <p><b>Conclusion / décision :</b><br/>${htmlEscape(point.conclusion || '—').replace(/\n/g, '<br/>')}</p>
           </section>`;
@@ -45550,8 +47968,22 @@ section{page-break-inside:avoid;border-bottom:1px solid #e5e7eb;padding-bottom:9
                           onClick={() => setPointOuvert(point.id)}
                           className="w-full text-left rounded-xl border p-3 transition-colors"
                           style={{
-                            borderColor: selectionne ? C.navy : C.line,
-                            background: selectionne ? '#F3F6FB' : '#fff',
+                            borderColor:
+                              point.id === 'agenda-1'
+                                ? selectionne
+                                  ? C.gold
+                                  : '#E7C983'
+                                : selectionne
+                                ? C.navy
+                                : C.line,
+                            background:
+                              point.id === 'agenda-1'
+                                ? selectionne
+                                  ? '#FFF9ED'
+                                  : '#FFFCF5'
+                                : selectionne
+                                ? '#F3F6FB'
+                                : '#fff',
                           }}
                         >
                           <div className="flex items-start gap-3">
@@ -45578,9 +48010,17 @@ section{page-break-inside:avoid;border-bottom:1px solid #e5e7eb;padding-bottom:9
                                 <Badge tone={point.termineAt ? 'teal' : point.demarreAt ? 'gold' : 'slate'}>
                                   {point.statut}
                                 </Badge>
-                                <Badge tone={vote.resultat === 'Adopté' ? 'teal' : vote.resultat === 'Rejeté' ? 'coral' : 'slate'}>
-                                  {vote.resultat}
-                                </Badge>
+                                {point.id === 'agenda-1' ? (
+                                  <Badge tone={point.ordreDuJourAdopte ? 'teal' : 'gold'}>
+                                    {point.ordreDuJourAdopte
+                                      ? 'ODJ adopté'
+                                      : `${(point.messages || []).length} message(s)`}
+                                  </Badge>
+                                ) : (
+                                  <Badge tone={vote.resultat === 'Adopté' ? 'teal' : vote.resultat === 'Rejeté' ? 'coral' : 'slate'}>
+                                    {vote.resultat}
+                                  </Badge>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -45748,6 +48188,577 @@ section{page-break-inside:avoid;border-bottom:1px solid #e5e7eb;padding-bottom:9
                     const propositionsLiees = propositions.filter((item) =>
                       (point.propositionIds || []).includes(String(item.id))
                     );
+
+                    if (point.id === 'agenda-1') {
+                      const membresPresents = participants.filter(
+                        (participant) => participant.present
+                      );
+                      const modifications = point.modificationsOrdreDuJour || [];
+                      const propositionsEnAttente = modifications.filter(
+                        (item) => item.statut === 'Proposée'
+                      ).length;
+
+                      return (
+                        <Card
+                          key={point.id}
+                          className="p-0 min-w-0 overflow-hidden"
+                          style={{
+                            borderColor: '#E7C983',
+                            boxShadow: '0 8px 24px rgba(201, 150, 47, 0.08)',
+                          }}
+                        >
+                          <div
+                            className="p-4 md:p-5"
+                            style={{
+                              background:
+                                'linear-gradient(135deg, #FFF9ED 0%, #FFFFFF 72%)',
+                              borderBottom: `1px solid ${C.line}`,
+                            }}
+                          >
+                            <div className="flex items-start justify-between gap-4 flex-wrap">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div
+                                  className="w-10 h-10 rounded-xl flex items-center justify-center text-sm font-bold text-white shrink-0"
+                                  style={{ background: C.gold }}
+                                >
+                                  1
+                                </div>
+                                <div>
+                                  <Eyebrow>Ouverture du comité · gouvernance</Eyebrow>
+                                  <h3
+                                    className="text-base font-bold mt-0.5"
+                                    style={{ color: C.ink, ...F_DISPLAY }}
+                                  >
+                                    Validation du quorum & adoption de l&apos;ordre du jour
+                                  </h3>
+                                  <p className="text-[11px] mt-1 max-w-3xl" style={{ color: C.sub }}>
+                                    Ce point constitue formellement la séance. Les membres
+                                    présents peuvent échanger, proposer une modification du
+                                    programme puis adopter l&apos;ordre du jour avant le
+                                    démarrage des sujets d&apos;investissement.
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                                  {quorumAtteint
+                                    ? `Quorum atteint · ${presents}/${participants.length}`
+                                    : `Quorum insuffisant · ${presents}/${participants.length}`}
+                                </Badge>
+                                <Badge tone={point.ordreDuJourAdopte ? 'teal' : 'gold'}>
+                                  {point.ordreDuJourAdopte
+                                    ? 'Ordre du jour adopté'
+                                    : 'Ordre du jour à adopter'}
+                                </Badge>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 flex-wrap mt-4">
+                              {!point.demarreAt && (
+                                <Btn onClick={() => demarrerPoint(point.id)}>
+                                  Ouvrir la séance
+                                </Btn>
+                              )}
+                              {point.demarreAt && !point.termineAt && (
+                                <Btn
+                                  onClick={adopterOrdreDuJour}
+                                  disabled={!quorumAtteint}
+                                >
+                                  Valider le quorum & adopter l&apos;ordre du jour
+                                </Btn>
+                              )}
+                              {point.termineAt && (
+                                <Btn tone="ghost" onClick={() => rouvrirPoint(point.id)}>
+                                  Rouvrir la discussion
+                                </Btn>
+                              )}
+                              <span className="text-[10px]" style={{ color: C.sub }}>
+                                {point.debut}–{point.fin} · {point.duree} min prévues
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="p-4 md:p-5 space-y-4">
+                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                              <div
+                                className="rounded-2xl border p-4"
+                                style={{ borderColor: C.line, background: '#FAFBFD' }}
+                              >
+                                <div className="flex items-center justify-between gap-3">
+                                  <div>
+                                    <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                      Membres de la séance
+                                    </div>
+                                    <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                                      Les membres présents peuvent participer au chat et aux
+                                      propositions de modification.
+                                    </div>
+                                  </div>
+                                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                                    {membresPresents.length} présent(s)
+                                  </Badge>
+                                </div>
+
+                                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  {participants.map((participant) => (
+                                    <div
+                                      key={participant.id}
+                                      className="p-3 rounded-xl border"
+                                      style={{
+                                        borderColor: participant.present
+                                          ? '#BFE6D9'
+                                          : C.line,
+                                        background: participant.present
+                                          ? '#F2FBF7'
+                                          : '#fff',
+                                      }}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="min-w-0">
+                                          <div className="text-xs font-semibold" style={{ color: C.ink }}>
+                                            {participant.nom}
+                                          </div>
+                                          <div className="text-[9px]" style={{ color: C.sub }}>
+                                            {participant.fonction}
+                                          </div>
+                                        </div>
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                                          style={{
+                                            background: participant.present
+                                              ? C.teal
+                                              : '#C7CBD4',
+                                          }}
+                                        />
+                                      </div>
+                                      <div
+                                        className="text-[9px] mt-1 font-semibold"
+                                        style={{
+                                          color: participant.present ? C.teal : C.sub,
+                                        }}
+                                      >
+                                        {participant.present ? 'Présent' : 'Absent'}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div
+                                className="rounded-2xl border overflow-hidden flex flex-col"
+                                style={{ borderColor: C.line, minHeight: 310 }}
+                              >
+                                <div
+                                  className="p-3 flex items-center justify-between gap-3"
+                                  style={{ background: '#F6F8FC', borderBottom: `1px solid ${C.line}` }}
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <MessageSquare size={15} style={{ color: C.indigo }} />
+                                    <div>
+                                      <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                        Discussion du comité
+                                      </div>
+                                      <div className="text-[9px]" style={{ color: C.sub }}>
+                                        Échanges relatifs à l&apos;ordre du jour
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <Badge tone="slate">
+                                    {(point.messages || []).length} message(s)
+                                  </Badge>
+                                </div>
+
+                                <div
+                                  className="p-3 space-y-2 flex-1 overflow-auto"
+                                  style={{ maxHeight: 220, background: '#fff' }}
+                                >
+                                  {(point.messages || []).length === 0 ? (
+                                    <div className="text-[10px] p-4 text-center" style={{ color: C.sub }}>
+                                      Aucun échange pour le moment. Un membre présent peut
+                                      proposer une observation ou une modification.
+                                    </div>
+                                  ) : (
+                                    (point.messages || []).map((chat) => (
+                                      <div
+                                        key={chat.id}
+                                        className="p-2.5 rounded-xl"
+                                        style={{ background: '#F6F8FC' }}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="text-[10px] font-bold" style={{ color: C.navy }}>
+                                            {chat.auteur}
+                                          </div>
+                                          <div className="text-[8px]" style={{ color: C.sub, ...F_MONO }}>
+                                            {new Date(chat.creeAt).toLocaleTimeString('fr-FR', {
+                                              hour: '2-digit',
+                                              minute: '2-digit',
+                                            })}
+                                          </div>
+                                        </div>
+                                        <div className="text-[8px]" style={{ color: C.sub }}>
+                                          {chat.fonction}
+                                        </div>
+                                        <div className="text-[10px] mt-1.5" style={{ color: C.ink }}>
+                                          {chat.texte}
+                                        </div>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+
+                                <div
+                                  className="p-3"
+                                  style={{ borderTop: `1px solid ${C.line}`, background: '#FAFBFD' }}
+                                >
+                                  <select
+                                    value={auteurChatOrdreDuJour}
+                                    onChange={(event) =>
+                                      setAuteurChatOrdreDuJour(event.target.value)
+                                    }
+                                    className="w-full px-3 py-2 rounded-xl border text-xs mb-2"
+                                    style={{ borderColor: C.line, background: '#fff' }}
+                                  >
+                                    {membresPresents.map((participant) => (
+                                      <option key={participant.id} value={participant.id}>
+                                        {participant.nom} · {participant.fonction}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <div className="flex gap-2">
+                                    <input
+                                      value={messageChatOrdreDuJour}
+                                      disabled={!point.demarreAt || point.termineAt}
+                                      onChange={(event) =>
+                                        setMessageChatOrdreDuJour(event.target.value)
+                                      }
+                                      onKeyDown={(event) => {
+                                        if (event.key === 'Enter') {
+                                          event.preventDefault();
+                                          envoyerMessageOrdreDuJour();
+                                        }
+                                      }}
+                                      placeholder={
+                                        point.demarreAt
+                                          ? 'Écrire une observation ou une proposition...'
+                                          : 'Ouvrez la séance pour démarrer la discussion'
+                                      }
+                                      className="flex-1 px-3 py-2 rounded-xl border text-xs"
+                                      style={{ borderColor: C.line }}
+                                    />
+                                    <Btn
+                                      tone="ghost"
+                                      disabled={!point.demarreAt || point.termineAt}
+                                      onClick={envoyerMessageOrdreDuJour}
+                                    >
+                                      Envoyer
+                                    </Btn>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div
+                              className="rounded-2xl border p-4"
+                              style={{ borderColor: '#E7C983', background: '#FFFCF5' }}
+                            >
+                              <div className="flex items-start justify-between gap-3 flex-wrap">
+                                <div>
+                                  <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                    Proposer une modification de l&apos;ordre du jour
+                                  </div>
+                                  <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                                    Les participants peuvent demander l&apos;ajout, la
+                                    modification ou le retrait d&apos;un point avant
+                                    adoption définitive du programme.
+                                  </div>
+                                </div>
+                                <Badge tone={propositionsEnAttente ? 'gold' : 'slate'}>
+                                  {propositionsEnAttente} proposition(s) en attente
+                                </Badge>
+                              </div>
+
+                              <div className="grid grid-cols-1 md:grid-cols-4 gap-2 mt-3">
+                                <select
+                                  value={propositionModificationOrdreDuJour.type}
+                                  disabled={!point.demarreAt || point.termineAt}
+                                  onChange={(event) =>
+                                    setPropositionModificationOrdreDuJour((current) => ({
+                                      ...current,
+                                      type: event.target.value,
+                                      pointId: '',
+                                      titre: '',
+                                    }))
+                                  }
+                                  className="px-3 py-2 rounded-xl border text-xs"
+                                  style={{ borderColor: C.line, background: '#fff' }}
+                                >
+                                  <option value="ajout">Ajouter un point</option>
+                                  <option value="modification">Modifier un point</option>
+                                  <option value="suppression">Retirer un point</option>
+                                </select>
+
+                                {propositionModificationOrdreDuJour.type !== 'ajout' && (
+                                  <select
+                                    value={propositionModificationOrdreDuJour.pointId}
+                                    disabled={!point.demarreAt || point.termineAt}
+                                    onChange={(event) => {
+                                      const cible = agenda.find(
+                                        (item) => item.id === event.target.value
+                                      );
+                                      setPropositionModificationOrdreDuJour((current) => ({
+                                        ...current,
+                                        pointId: event.target.value,
+                                        titre:
+                                          current.type === 'modification'
+                                            ? cible?.titre || ''
+                                            : '',
+                                        duree: cible?.duree || current.duree,
+                                      }));
+                                    }}
+                                    className="px-3 py-2 rounded-xl border text-xs"
+                                    style={{ borderColor: C.line, background: '#fff' }}
+                                  >
+                                    <option value="">Point concerné...</option>
+                                    {agenda
+                                      .filter((item) => item.id !== 'agenda-1')
+                                      .map((item) => (
+                                        <option key={item.id} value={item.id}>
+                                          {item.titre}
+                                        </option>
+                                      ))}
+                                  </select>
+                                )}
+
+                                {propositionModificationOrdreDuJour.type !== 'suppression' && (
+                                  <input
+                                    value={propositionModificationOrdreDuJour.titre}
+                                    disabled={!point.demarreAt || point.termineAt}
+                                    onChange={(event) =>
+                                      setPropositionModificationOrdreDuJour((current) => ({
+                                        ...current,
+                                        titre: event.target.value,
+                                      }))
+                                    }
+                                    placeholder="Nouvel intitulé / nouveau point"
+                                    className="md:col-span-2 px-3 py-2 rounded-xl border text-xs"
+                                    style={{ borderColor: C.line }}
+                                  />
+                                )}
+
+                                <input
+                                  type="number"
+                                  min="5"
+                                  step="5"
+                                  value={propositionModificationOrdreDuJour.duree}
+                                  disabled={
+                                    !point.demarreAt ||
+                                    point.termineAt ||
+                                    propositionModificationOrdreDuJour.type === 'suppression'
+                                  }
+                                  onChange={(event) =>
+                                    setPropositionModificationOrdreDuJour((current) => ({
+                                      ...current,
+                                      duree: event.target.value,
+                                    }))
+                                  }
+                                  className="px-3 py-2 rounded-xl border text-xs"
+                                  style={{ borderColor: C.line }}
+                                  title="Durée proposée en minutes"
+                                />
+                              </div>
+
+                              <div className="flex gap-2 mt-2">
+                                <input
+                                  value={propositionModificationOrdreDuJour.justification}
+                                  disabled={!point.demarreAt || point.termineAt}
+                                  onChange={(event) =>
+                                    setPropositionModificationOrdreDuJour((current) => ({
+                                      ...current,
+                                      justification: event.target.value,
+                                    }))
+                                  }
+                                  placeholder="Motif / justification de la modification..."
+                                  className="flex-1 px-3 py-2 rounded-xl border text-xs"
+                                  style={{ borderColor: C.line }}
+                                />
+                                <Btn
+                                  disabled={!point.demarreAt || point.termineAt}
+                                  onClick={proposerModificationOrdreDuJour}
+                                >
+                                  Soumettre
+                                </Btn>
+                              </div>
+
+                              {modifications.length > 0 && (
+                                <div className="mt-4 space-y-2">
+                                  {modifications.map((modification) => {
+                                    const cible = agenda.find(
+                                      (item) => item.id === modification.pointId
+                                    );
+                                    return (
+                                      <div
+                                        key={modification.id}
+                                        className="p-3 rounded-xl border flex items-start justify-between gap-3 flex-wrap"
+                                        style={{
+                                          borderColor:
+                                            modification.statut === 'Acceptée'
+                                              ? '#BFE6D9'
+                                              : modification.statut === 'Rejetée'
+                                              ? '#F1C5BF'
+                                              : '#E7C983',
+                                          background:
+                                            modification.statut === 'Acceptée'
+                                              ? '#F2FBF7'
+                                              : modification.statut === 'Rejetée'
+                                              ? '#FFF7F5'
+                                              : '#fff',
+                                        }}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <Badge
+                                              tone={
+                                                modification.statut === 'Acceptée'
+                                                  ? 'teal'
+                                                  : modification.statut === 'Rejetée'
+                                                  ? 'coral'
+                                                  : 'gold'
+                                              }
+                                            >
+                                              {modification.statut}
+                                            </Badge>
+                                            <span className="text-[10px] font-bold" style={{ color: C.ink }}>
+                                              {modification.type === 'ajout'
+                                                ? 'Ajout'
+                                                : modification.type === 'modification'
+                                                ? 'Modification'
+                                                : 'Retrait'}
+                                            </span>
+                                          </div>
+                                          <div className="text-[10px] mt-1" style={{ color: C.ink }}>
+                                            {modification.type === 'suppression'
+                                              ? `Retirer : ${cible?.titre || 'point sélectionné'}`
+                                              : modification.type === 'modification'
+                                              ? `${cible?.titre || 'Point'} → ${modification.titre}`
+                                              : modification.titre}
+                                          </div>
+                                          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                                            Proposé par {modification.auteur}
+                                            {modification.justification
+                                              ? ` · ${modification.justification}`
+                                              : ''}
+                                          </div>
+                                        </div>
+
+                                        {modification.statut === 'Proposée' && (
+                                          <div className="flex items-center gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                statuerModificationOrdreDuJour(
+                                                  modification.id,
+                                                  'Acceptée'
+                                                )
+                                              }
+                                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                                              style={{
+                                                background: '#E4F5EF',
+                                                color: C.teal,
+                                              }}
+                                            >
+                                              Accepter
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                statuerModificationOrdreDuJour(
+                                                  modification.id,
+                                                  'Rejetée'
+                                                )
+                                              }
+                                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                                              style={{
+                                                background: '#FFF0ED',
+                                                color: C.coral,
+                                              }}
+                                            >
+                                              Rejeter
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                              <div className="rounded-2xl border p-4" style={{ borderColor: C.line }}>
+                                <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                  Ordre du jour après modifications
+                                </div>
+                                <div className="mt-2 space-y-1.5">
+                                  {agenda.map((item, index) => (
+                                    <div
+                                      key={item.id}
+                                      className="flex items-center gap-2 text-[10px]"
+                                    >
+                                      <span
+                                        className="w-5 h-5 rounded-md flex items-center justify-center font-bold text-white shrink-0"
+                                        style={{
+                                          background:
+                                            item.id === 'agenda-1' ? C.gold : C.navy,
+                                        }}
+                                      >
+                                        {index + 1}
+                                      </span>
+                                      <span style={{ color: C.ink }}>{item.titre}</span>
+                                      <span style={{ color: C.sub }}>· {item.duree} min</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div
+                                className="rounded-2xl border p-4"
+                                style={{
+                                  borderColor: point.ordreDuJourAdopte
+                                    ? '#BFE6D9'
+                                    : '#E7C983',
+                                  background: point.ordreDuJourAdopte
+                                    ? '#F2FBF7'
+                                    : '#FFFCF5',
+                                }}
+                              >
+                                <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                  Décision d&apos;ouverture
+                                </div>
+                                <div className="text-[10px] mt-2" style={{ color: C.sub }}>
+                                  {point.ordreDuJourAdopte
+                                    ? point.conclusion
+                                    : "Après discussion, toutes les modifications proposées doivent être statuées avant l'adoption de l'ordre du jour."}
+                                </div>
+                                {!point.ordreDuJourAdopte && (
+                                  <Btn
+                                    className="mt-3"
+                                    disabled={
+                                      !point.demarreAt ||
+                                      !quorumAtteint ||
+                                      propositionsEnAttente > 0
+                                    }
+                                    onClick={adopterOrdreDuJour}
+                                  >
+                                    Adopter l&apos;ordre du jour
+                                  </Btn>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </Card>
+                      );
+                    }
 
                     return (
                       <Card key={point.id} className="p-4 md:p-5 min-w-0">
@@ -47050,61 +50061,6 @@ function ClientDisinvestmentPlan({ goClient, devise }) {
         </Card>
       </div>
 
-      <Card className="p-5" style={{ borderColor: C.navy }}>
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div>
-            <Eyebrow>Processus recommandé</Eyebrow>
-            <div className="text-sm font-bold" style={{ color: C.ink }}>
-              Séquence de retour en conformité
-            </div>
-            <div className="text-[10px] mt-1 max-w-4xl" style={{ color: C.sub }}>
-              Le principe est de privilégier les mécanismes naturels
-              (non-réinvestissement, échéances et liquidité disponible) avant de
-              forcer des cessions supplémentaires.
-            </div>
-          </div>
-          <Badge tone={approche === 'rapide' ? 'coral' : 'navy'}>
-            {approche === 'rapide' ? 'Approche rapide' : 'Approche progressive'}
-          </Badge>
-        </div>
-
-        <div className="grid grid-cols-3 gap-3 mt-4">
-          {etapes.map((etape) => (
-            <div
-              key={etape.numero}
-              className="p-4 rounded-2xl border"
-              style={{ borderColor: C.line, background: '#FAFAFC' }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div
-                  className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold"
-                  style={{ background: C.navy, color: '#fff' }}
-                >
-                  {etape.numero}
-                </div>
-                <Badge
-                  tone={
-                    etape.statut === 'Conforme' || etape.statut === 'Non requis'
-                      ? 'teal'
-                      : etape.statut === 'À simuler' || etape.statut === 'À appliquer'
-                      ? 'coral'
-                      : 'gold'
-                  }
-                >
-                  {etape.statut}
-                </Badge>
-              </div>
-              <div className="text-xs font-bold mt-3" style={{ color: C.ink }}>
-                {etape.titre}
-              </div>
-              <div className="text-[10px] mt-1 leading-relaxed" style={{ color: C.sub }}>
-                {etape.detail}
-              </div>
-            </div>
-          ))}
-        </div>
-      </Card>
-
       <Card className="p-0 overflow-hidden">
         <div className="p-4 flex items-start justify-between gap-4 flex-wrap">
           <div>
@@ -47654,33 +50610,6 @@ function ClientInvestmentSimulation({ devise, orders = [], ctx = {} }) {
         </div>
       </Card>
 
-      <Card className="p-5">
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div>
-            <Eyebrow>Évolution théorique</Eyebrow>
-            <div className="text-sm font-semibold" style={{ color: C.ink }}>
-              Portefeuille avant / après simulation · horizon 12 mois
-            </div>
-            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
-              Projection indicative fondée sur des hypothèses de rendement par classe d&apos;actifs ; elle ne constitue pas une prévision de marché.
-            </div>
-          </div>
-          <Badge tone="slate">Devise native : {portefeuille.devise}</Badge>
-        </div>
-        <ResponsiveContainer width="100%" height={280}>
-          <LineChart data={projection} margin={{ top: 16, right: 20, left: 10, bottom: 0 }}>
-            <CartesianGrid stroke={C.line} vertical={false} />
-            <XAxis dataKey="mois" tick={{ fontSize: 10, fill: C.sub }} tickLine={false} />
-            <YAxis tick={{ fontSize: 10, fill: C.sub }} tickFormatter={(value) => fmtCompactMontant(value)} width={75} />
-            <Tooltip
-              formatter={(value, name) => [`${fmt(Math.round(value))} ${portefeuille.devise}`, name === 'avant' ? 'Avant simulation' : 'Après simulation']}
-              contentStyle={{ borderRadius: 10, border: `1px solid ${C.line}`, fontSize: 11 }}
-            />
-            <Line type="monotone" dataKey="avant" stroke={C.navy} strokeWidth={2.2} dot={false} name="avant" />
-            <Line type="monotone" dataKey="apres" stroke={C.teal} strokeWidth={2.4} dot={false} name="apres" />
-          </LineChart>
-        </ResponsiveContainer>
-      </Card>
 
       <Card className="p-0 overflow-hidden" style={{ borderColor: C.gold }}>
         <div className="p-4 flex items-center justify-between gap-3 flex-wrap" style={{ background: '#FBF7EE' }}>
@@ -58402,6 +61331,12 @@ export default function App() {
                 )}
                 {clientScreen === 'client-disinvestment-plan' && (
                   <ClientDisinvestmentPlan
+                    goClient={goClient}
+                    devise={siteDevise}
+                  />
+                )}
+                {clientScreen === 'client-placement-committee' && (
+                  <ClientPlacementCommittee
                     goClient={goClient}
                     devise={siteDevise}
                   />
