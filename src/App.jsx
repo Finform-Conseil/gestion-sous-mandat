@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   PieChart,
@@ -5472,7 +5472,7 @@ const CLIENT_ASSET_CLASS_BASE_ORDER = [
 
 const CLIENT_INSTITUTION_ASSET_CLASS_PRESETS = {
   general: {
-    label: 'Institutionnel · univers général',
+    label: 'Institutionnel général',
     description:
       'Univers historique de la maquette. À utiliser si aucun profil sectoriel ne correspond exactement au mandat.',
     classes: [...CLIENT_ASSET_CLASS_BASE_ORDER],
@@ -5512,7 +5512,7 @@ const CLIENT_INSTITUTION_ASSET_CLASS_PRESETS = {
     ],
   },
   retraite: {
-    label: 'Caisse de retraite',
+    label: 'Caisse de retraite et fonds de pension',
     description:
       'Liste proposée pour une caisse de retraite : actifs de long terme, obligations, actions, immobilier, infrastructures et poches de diversification.',
     classes: [
@@ -5543,7 +5543,7 @@ const clientLoadInstitutionType = () => {
     const saved = window.localStorage.getItem(
       CLIENT_INSTITUTION_TYPE_STORAGE_KEY
     );
-    return CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[saved]
+    return CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[saved] && saved !== 'banque'
       ? saved
       : 'general';
   } catch {
@@ -7005,7 +7005,269 @@ const CLIENT_HORIZON_RESOURCE_PRESETS = {
   retraite: { court: 15, moyen: 30, long: 55 },
 };
 
-const clientDefaultHorizonLimitForClass = (classe, horizon) => {
+// Paramètres internes de planification (non réglementaires). Montants stockés en XOF.
+const CLIENT_INSTITUTION_ALM = {
+  assurance: {
+    title: 'Engagements envers les assurés',
+    out: ['Sinistres et prestations', 'Rachats et capitaux échus', 'Frais et autres décaissements'],
+    incoming: ['Primes nettes attendues', 'Recouvrements de réassurance'],
+    context: ['Sinistres, rachats et trésorerie de sécurité', 'Prestations différées et échéances contractuelles', 'Rentes, capitaux et engagements de longue durée'],
+  },
+  retraite: {
+    title: 'Engagements de retraite et de prévoyance',
+    out: ['Pensions et rentes', 'Capitaux et autres prestations', 'Frais de gestion'],
+    incoming: ['Cotisations attendues', 'Dotations et transferts attendus'],
+    context: ['Pensions et prestations à payer', 'Évolution des prestations et départs à la retraite', 'Engagements actuariels et pensions futures'],
+  },
+  general: {
+    title: 'Engagements financiers et besoins de trésorerie',
+    out: ['Charges et fournisseurs', 'Dette et remboursements', 'Investissements et autres décaissements'],
+    incoming: ['Encaissements opérationnels', 'Autres financements attendus'],
+    context: ['Exploitation, dette exigible et trésorerie', 'Projets et remboursements programmés', 'Réserves structurelles et projets de long terme'],
+  },
+};
+const clientAlmProfile = (type) => CLIENT_INSTITUTION_ALM[type] || CLIENT_INSTITUTION_ALM.general;
+// Scénarios fictifs : flux exprimés en fractions du patrimoine financier XOF.
+// Chaque ligne : décaissements par catégorie, encaissements par catégorie, marge.
+const CLIENT_ALM_DEMO_RATES = {
+  assurance: [[.22,.10,.03,.12,.02,.03],[.26,.15,.05,.10,.02,.03],[.15,.21,.03,.08,.02,.02]],
+  retraite: [[.19,.03,.02,.12,.01,.02],[.30,.05,.03,.10,.02,.025],[.65,.07,.03,.22,.02,.03]],
+  general: [[.17,.10,.05,.09,.02,.025],[.12,.17,.12,.08,.02,.02],[.10,.15,.20,.07,.02,.02]],
+};
+const clientAlmDemoEngagements = (type, assetsXof) => {
+  if (!Number.isFinite(assetsXof) || assetsXof <= 0) return {};
+  const rates = CLIENT_ALM_DEMO_RATES[type] || CLIENT_ALM_DEMO_RATES.general;
+  const keys = ['out0','out1','out2','in0','in1','buffer'];
+  return Object.fromEntries(CLIENT_PLACEMENT_HORIZONS.map(({id}, i) => [id,
+    Object.fromEntries(keys.map((key,j) => [key, Math.round(assetsXof * rates[i][j])]))
+  ]));
+};
+// Ne jamais remplacer des hypothèses déjà saisies, même partiellement ou à zéro.
+const clientAlmWithDemo = (policy, type, assetsXof) => {
+  const rows = policy?.engagements || {};
+  const hasEntries = Object.values(rows).some(row => Object.keys(row || {}).length > 0);
+  if (policy?.almSource !== 'demo' && (hasEntries || policy?.almSource === 'manual')) return policy;
+  return {...policy, almSource:'demo', engagements:clientAlmDemoEngagements(type, assetsXof)};
+};
+const clientAlmAmount = (value) => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
+const clientAlmNeed = (row = {}, type = 'general') => {
+  const profile = clientAlmProfile(type);
+  const out = profile.out.reduce((sum, _, i) => sum + clientAlmAmount(row[`out${i}`]), 0);
+  const incoming = profile.incoming.reduce((sum, _, i) => sum + clientAlmAmount(row[`in${i}`]), 0);
+  const buffer = clientAlmAmount(row.buffer);
+  return { out, incoming, buffer, need: Math.max(0, out - incoming + buffer) };
+};
+const clientAlmIsEntered = (row, type) => {
+  const profile = clientAlmProfile(type);
+  return [...profile.out.map((_, i) => `out${i}`), ...profile.incoming.map((_, i) => `in${i}`), 'buffer']
+    .every((key) => row?.[key] !== '' && row?.[key] != null && Number.isFinite(Number(row[key])) && Number(row[key]) >= 0);
+};
+// Projection ALM : flux externes nominaux, sans rendement ni cession implicite.
+// Les périodes agrégées sont réparties uniformément : hypothèse de démonstration,
+// et non échéancier contractuel ou calcul actuariel. Tous les calculs sont en XOF.
+const clientHasForecast = type => ['assurance', 'retraite'].includes(type);
+const CLIENT_FORECAST_SCENARIOS = { prudent: 0.8, central: 0.95, optimiste: 1 };
+const CLIENT_FORECAST_PERIODS = [3, 6, 12, 36, 60, 120, 240, 360];
+const clientForecastDefaults = { months: 12, scenario: 'central', recovery: 95, longYears: 30, plan: [] };
+const clientLoadForecastSettings = type => {
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(`gsm-forecast-v1-${type}`) || '{}');
+    return {...clientForecastDefaults,
+      months: CLIENT_FORECAST_PERIODS.includes(raw.months) ? raw.months : 12,
+      scenario: Object.hasOwn(CLIENT_FORECAST_SCENARIOS,raw.scenario) ? raw.scenario : 'central',
+      recovery: typeof raw.recovery === 'number' && raw.recovery >= 0 && raw.recovery <= 100 ? raw.recovery : 95,
+      longYears: [10,20,30].includes(raw.longYears) ? raw.longYears : 30,
+      plan: Array.isArray(raw.plan) ? raw.plan.filter(r=>r && Number.isInteger(r.month) && r.month>=1 && r.month<=360 && typeof r.classe==='string' && typeof r.currency==='string' && typeof r.amount==='number' && Number.isFinite(r.amount) && r.amount>0) : []};
+  } catch { return {...clientForecastDefaults}; }
+};
+// Collecte des flux externes institutionnels : périodes mensuelles non cumulatives.
+const CLIENT_FLOW_HEADERS = ['Mois (AAAA-MM)','Encaissement 1','Encaissement 2','Décaissement 1','Décaissement 2','Décaissement 3','Réserve minimale','Source / commentaire'];
+const CLIENT_FLOW_DETAIL = {
+  "retraite": {
+    "incoming": [
+      "Cotisations salariales",
+      "Cotisations patronales",
+      "Cotisations volontaires",
+      "Cotisations indépendants",
+      "Arriérés de cotisations recouvrés",
+      "Majorations et pénalités encaissées",
+      "Subventions et dotations publiques",
+      "Transferts externes reçus",
+      "Autres recettes externes"
+    ],
+    "out": [
+      "Pensions de vieillesse",
+      "Pensions de survivants",
+      "Pensions d’invalidité",
+      "Capitaux et remboursements de cotisations",
+      "Prestations familiales",
+      "Prestations maternité",
+      "Accidents du travail et maladies professionnelles",
+      "Prestations maladie et santé",
+      "Autres prestations sociales",
+      "Salaires et charges du personnel",
+      "Frais administratifs et fonctionnement",
+      "Investissements propres hors placements financiers",
+      "Impôts et taxes",
+      "Service de la dette",
+      "Transferts externes versés",
+      "Autres décaissements externes"
+    ]
+  },
+  "assurance": {
+    "incoming": [
+      "Primes vie encaissées",
+      "Primes non-vie encaissées",
+      "Arriérés de primes recouvrés",
+      "Recouvrements de réassurance",
+      "Recours et récupérations",
+      "Subventions et dotations",
+      "Autres recettes externes"
+    ],
+    "out": [
+      "Sinistres non-vie",
+      "Capitaux décès",
+      "Capitaux à échéance",
+      "Rentes servies",
+      "Rachats de contrats",
+      "Primes cédées en réassurance",
+      "Commissions et frais d’acquisition",
+      "Salaires et charges du personnel",
+      "Frais administratifs et fonctionnement",
+      "Investissements propres hors placements financiers",
+      "Impôts et taxes",
+      "Service de la dette",
+      "Autres décaissements externes"
+    ]
+  }
+};
+const clientFlowHeaders = type => {const p=CLIENT_FLOW_DETAIL[type];return [CLIENT_FLOW_HEADERS[0],...p.incoming,...p.out,"Réserve minimale","Source / commentaire"];};
+const clientFlowMonth = v => typeof v==='string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v) ? Number(v.slice(0,4))*12+Number(v.slice(5))-1 : null;
+const clientFlowMonthLabel = n => `${Math.floor(n/12)}-${String(n%12+1).padStart(2,'0')}`;
+const clientFlowParse = (wb,type) => {
+  const read = name => {if(!wb.Sheets[name])throw new Error(`Feuille manquante : ${name}`);return XLSX.utils.sheet_to_json(wb.Sheets[name],{header:1,raw:true,defval:null,blankrows:false});};
+  const meta=read('Identification');
+  const val=k=>meta.find(r=>r[0]===k)?.[1];
+  const version=val('Version'), detailed=version==='GSM-FLUX-2';
+  if(!['GSM-FLUX-1','GSM-FLUX-2'].includes(version)||val('Profil')!==type||val('Devise')!=='XOF')throw new Error('Version, profil ou devise incorrects (XOF requis).');
+  const institution=String(val('Institution')||'').trim(), base=clientFlowMonth(val('Mois de référence'));
+  if(!institution||base===null)throw new Error('Renseigner institution et mois de référence.');
+  const headers=detailed?clientFlowHeaders(type):CLIENT_FLOW_HEADERS;
+  const inCount=detailed?CLIENT_FLOW_DETAIL[type].incoming.length:2;
+  const count=headers.length-3;
+  const parse=(name,forecast)=>{
+    const [header,...data]=read(name);
+    if(!headers.every((h,i)=>header?.[i]===h))throw new Error(`En-têtes incorrects : ${name}`);
+    const result=data.filter(r=>r.some(v=>v!==null&&v!=='' )).map((r,i)=>{
+      const month=clientFlowMonth(r[0]);
+      if(month===null|| (forecast?month<=base:month>base))throw new Error(`${name}, ligne ${i+2} : mois invalide.`);
+      const nums=r.slice(1,count+2);
+      if(nums.length!==count+1||nums.some(v=>typeof v!=='number'||!Number.isFinite(v)||v<0))throw new Error(`${name}, ligne ${i+2} : tous les montants numériques positifs ou nuls requis (0 si non applicable).`);
+      return {month,gross:nums.slice(0,inCount).reduce((a,b)=>a+b,0),out:nums.slice(inCount,-1).reduce((a,b)=>a+b,0),reserve:nums.at(-1),values:nums,source:String(r[count+2]||'')};
+    }).sort((a,b)=>a.month-b.month);
+    if(!result.length||result.some((r,i)=>i&&r.month!==result[i-1].month+1)|| (forecast?result[0].month!==base+1:result.at(-1).month!==base))throw new Error(`${name} : série mensuelle continue requise, sans doublons, raccordée au mois de référence.`);
+    if(forecast&&result.length>360)throw new Error('Maximum 360 mois prévisionnels.');
+    return result;
+  };
+  return {institution,base,version,history:parse('Flux historiques',false),future:parse('Flux prévisionnels',true)};
+};
+const clientFlowLoad = type => {try{return JSON.parse(window.sessionStorage.getItem(`gsm-institution-flux-${type}`)||'null');}catch{return null;}};
+const clientFlowSave = (type,data) => {if(data)window.sessionStorage.setItem(`gsm-institution-flux-${type}`,JSON.stringify(data));else window.sessionStorage.removeItem(`gsm-institution-flux-${type}`);};
+// Exemples fictifs, uniquement pour illustrer le modèle de collecte.
+const clientFlowExampleRows = (type, base, future) => {
+  const incoming = type==='retraite' ? [240,360,12,18,22,3,25,8,4] : [250,380,20,42,8,3,5];
+  const out = type==='retraite' ? [310,42,18,15,35,12,8,16,7,38,22,10,3,12,5,4] : [210,35,45,22,30,65,28,36,20,10,5,12,4];
+  const count=future?12:6;
+  return Array.from({length:count},(_,i)=>{
+    const month=base+(future?i+1:i-count+1);
+    const variation=1+(future?0.04:0)+i*0.008;
+    const amounts=[...incoming,...out].map((v,j)=>Math.round(v*1000000*variation*(1+(((i+j)%5)-2)*0.015)));
+    return [clientFlowMonthLabel(month),...amounts,500000000,'SIMULATION — exemple fictif à remplacer'];
+  });
+};
+const clientFlowDownload = type => {
+  const wb=XLSX.utils.book_new(), profile=CLIENT_FLOW_DETAIL[type], headers=clientFlowHeaders(type);
+  const now=new Date(), base=now.getFullYear()*12+now.getMonth()-1;
+  const sheets={
+    'Identification':[['Champ','Valeur'],['Version','GSM-FLUX-2'],['Profil',type],['Institution','Institution fictive — SIMULATION'],['Devise','XOF'],['Mois de référence',clientFlowMonthLabel(base)]],
+    'Flux historiques':[headers,...clientFlowExampleRows(type,base,false)], 'Flux prévisionnels':[headers,...clientFlowExampleRows(type,base,true)],
+    'Guide':[['Champ','Instruction'],['Exemples','Toutes les valeurs sont fictives. Remplacer le nom, le mois de référence et toutes les lignes simulées avant un usage réel.'],['Mois','AAAA-MM en texte. Historique jusqu’au mois de référence inclus ; prévisions dès le mois suivant.'],...profile.incoming.map(h=>[h,'Encaissement externe distinct, sans double comptage.']),...profile.out.map(h=>[h,'Décaissement externe distinct, sans double comptage.']),['Réserve minimale','Stock de sécurité de fin de mois, non cumulatif.'],['Montants','XOF en unités, chiffres positifs ou nuls. 0 si non applicable ; ne pas confondre inconnu et zéro.'],['Périmètre','Exclure transferts internes, achats/ventes de titres et flux SGI déjà suivis. Ventiler chaque flux une seule fois.'],['Historique','60 mois recommandés, flux effectivement encaissés ou payés.'],['Prévisions','Flux bruts avant coefficient de recouvrement, série continue, maximum 360 mois.'],['Référence','Aligner sur la date des liquidités SGI.'],['Confidentialité','Données agrégées uniquement.']]
+  };
+  Object.entries(sheets).forEach(([name,rows])=>{const ws=XLSX.utils.aoa_to_sheet(rows);ws['!cols']=rows[0].map((_,i)=>({wch:name==='Guide'?(i===1?100:45):name==='Identification'?30:i===0?18:Math.min(45,Math.max(24,rows[0][i].length+2))}));XLSX.utils.book_append_sheet(wb,ws,name);});
+  XLSX.writeFile(wb,`GSM_Flux_${type}.xlsx`);
+};
+
+const clientBuildForecast = ({type, policy, assets, cash, settings}) => {
+  if (!clientHasForecast(type) || !Number.isFinite(assets) || assets < 0 || !Number.isFinite(cash) || cash < 0) return null;
+  const imported=settings.institutionFlows;
+  if(imported && settings.months>imported.future.length)return null;
+  const recoveryRate=settings.scenario==='central'?settings.recovery/100:CLIENT_FORECAST_SCENARIOS[settings.scenario];
+  const horizons = CLIENT_PLACEMENT_HORIZONS.map((h,i) => {
+    if(imported){
+      const start=[0,12,60][i], end=[12,60,settings.longYears*12][i];
+      const data=imported.future.slice(start,end), gross=data.reduce((a,r)=>a+r.gross,0),out=data.reduce((a,r)=>a+r.out,0),buffer=Math.max(0,...data.map(r=>r.reserve));
+      return {...h,start,end,gross,out,buffer,incoming:gross*recoveryRate,need:Math.max(0,out-gross*recoveryRate+buffer),covered:data.length,expected:end-start};
+    }
+    const row = policy?.engagements?.[h.id];
+    if (!clientAlmIsEntered(row,type)) return null;
+    const a = clientAlmNeed(row,type);
+    const recovery = settings.scenario === 'central' ? settings.recovery / 100 : CLIENT_FORECAST_SCENARIOS[settings.scenario];
+    // Le coefficient porte sur les encaissements externes, pas sur le patrimoine détenu.
+    const incoming = a.incoming * recovery;
+    return {...h, ...a, gross:a.incoming, incoming, need:Math.max(0,a.out-incoming+a.buffer), start:[0,12,60][i], end:[12,60,settings.longYears*12][i]};
+  });
+  if (horizons.some(h=>!h) || settings.months > settings.longYears*12) return null;
+  let balance = cash, cumulativeIn = 0, cumulativeOut = 0;
+  const rows = [{month:0,incoming:0,out:0,gross:0,balance:cash,reserve:imported?imported.history.at(-1).reserve:horizons[0].buffer, assets, net:cash-(imported?imported.history.at(-1).reserve:horizons[0].buffer)}];
+  for(let m=1;m<=settings.months;m++) {
+    const h = horizons.find(h=>m>h.start && m<=h.end);
+    const duration = h.end-h.start;
+    const actual=imported?.future[m-1];
+    const incoming=actual?actual.gross*recoveryRate:h.incoming/duration, out=actual?actual.out:h.out/duration;
+    const reserve=actual?actual.reserve:h.buffer, gross=actual?actual.gross:h.gross/duration;
+    cumulativeIn+=incoming; cumulativeOut+=out; balance+=incoming-out;
+    rows.push({month:m,incoming,out,gross,balance,reserve,assets:assets+cumulativeIn-cumulativeOut,net:balance-reserve});
+  }
+  const end=rows[rows.length-1];
+  // Excédent mobilisable à une date, après les besoins de tous les mois suivants.
+  let floor=Infinity;
+  const timeline=rows.map(r=>({...r}));
+  for(let i=timeline.length-1;i>=0;i--){floor=Math.min(floor,timeline[i].net);timeline[i].safe=Math.max(0,floor);}
+  const plan=(settings.plan||[]).filter(r=>r.month<=settings.months);
+  const planned=plan.reduce((a,r)=>a+r.amount,0);
+  let cumulativePlanned=0;
+  const afterPlan=timeline.map(r=>{cumulativePlanned+=plan.filter(p=>p.month===r.month).reduce((a,p)=>a+p.amount,0);return {...r,plannedBalance:r.balance-cumulativePlanned};});
+  const planValid=plan.every(p=>Number.isFinite(p.amount)&&p.amount>0&&p.classe!=='Liquidité'&&Object.hasOwn(FX,p.currency)) && afterPlan.every(r=>r.plannedBalance>=r.reserve-0.000001);
+  return {horizons,rows:afterPlan,end, plan,planned,planValid, incoming:cumulativeIn,out:cumulativeOut, gross:rows.reduce((a,r)=>a+r.gross,0), capacity:Math.max(0,end.net), immediate:timeline[0].safe, deficit:Math.max(0,-Math.min(...rows.map(r=>r.net))), liquidityDeficit:Math.max(0,-Math.min(...rows.map(r=>r.balance)))};
+};
+const clientForecastInputs = (portefeuilles, orders, type, policy, settings) => {
+  const assets=portefeuilles.reduce((a,p)=>a+clientPortfolioValueIn(p,'XOF'),0);
+  const cash=portefeuilles.reduce((a,p)=>a+clientAvailableCashIn(p,orders,'XOF'),0);
+  return clientBuildForecast({type,policy:clientAlmWithDemo(policy,type,assets),assets,cash,settings});
+};
+function useClientForecastSettings(type) {
+  const [entry,setEntry]=useState(()=>({type,value:clientLoadForecastSettings(type)}));
+  const settings={...(entry.type===type?entry.value:clientLoadForecastSettings(type)),institutionFlows:clientFlowLoad(type)};
+  const update=patch=>{const value={...settings,...patch}; setEntry({type,value});try{window.localStorage.setItem(`gsm-forecast-v1-${type}`,JSON.stringify({...value,institutionFlows:undefined}));}catch{}};
+  return [settings,update];
+}
+
+const clientAlmResourceShares = (needs, assets) => {
+  if (!Number.isFinite(assets) || assets <= 0 || needs.some((n) => !Number.isFinite(n) || n < 0) || needs.reduce((a,b) => a+b,0) > assets) return null;
+  const court = Math.ceil(needs[0] / assets * 10000) / 100;
+  const moyen = Math.ceil(needs[1] / assets * 10000) / 100;
+  const long = Number((100 - court - moyen).toFixed(2));
+  if (long < 0 || long / 100 * assets + 0.01 < needs[2]) return null;
+  return { court, moyen, long };
+};
+
+const clientDefaultHorizonLimitForClass = (classe, horizon, type = 'general') => {
+  const overrides = {
+    assurance: { court: { Liquidité: [30, 100], 'Actions cotées': [0, 0] }, moyen: { 'Obligations cotées': [30, 85], 'Actions cotées': [0, 15] }, long: { 'Obligations cotées': [30, 85], 'Actions cotées': [0, 30], Liquidité: [2, 20] } },
+    retraite: { court: { Liquidité: [25, 100], 'Actions cotées': [0, 0] }, moyen: { 'Obligations cotées': [25, 85] }, long: { 'Obligations cotées': [15, 75], 'Actions cotées': [10, 50], Infrastructures: [0, 30] } },
+  };
+  const specific = overrides[type]?.[horizon]?.[classe];
+  if (specific) return { min: specific[0], max: specific[1] };
   const defaults = {
     court: {
       Liquidité: [20, 100],
@@ -7066,6 +7328,25 @@ const clientDefaultHorizonLimitForClass = (classe, horizon) => {
     : { min: 0, max: 50 };
 };
 
+// Référentiel distinct de FX : une cible ne nécessite pas de taux de change.
+const CLIENT_POLICY_CURRENCY_CODES = Array.from(new Set([
+  ...('AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG').split(' '),
+  ...(typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('currency') : []),
+  ...Object.keys(FX),
+])).sort();
+const clientPolicyCurrencyName = (code) => {
+  try { return new Intl.DisplayNames(['fr'], {type:'currency'}).of(code); }
+  catch { return code; }
+};
+const clientCurrencyTargetTotal = (rows) => rows.reduce((sum, row) => sum + Math.round(Number(row.pct || 0)*100), 0);
+const clientCurrencyTargetsValid = (rows, excluded = {}) => Array.isArray(rows) && rows.length > 0 &&
+  new Set(rows.map(row => row.code)).size === rows.length &&
+  rows.every(row => CLIENT_POLICY_CURRENCY_CODES.includes(row.code) && row.pct !== '' && row.pct != null &&
+    Number.isFinite(Number(row.pct)) && Number(row.pct) >= 0 && Number(row.pct) <= 100 &&
+    Math.abs(Number(row.pct)*100 - Math.round(Number(row.pct)*100)) < 1e-7 &&
+    (Number(row.pct) === 0 || excluded[row.code] !== false)) && clientCurrencyTargetTotal(rows) === 10000;
+const clientDefaultCurrencyTargets = () => [{code:'XOF', pct:100}];
+
 const clientBuildHorizonPolicyDefault = (
   institutionType = clientLoadInstitutionType(),
   classes = CLIENT_ASSET_CLASS_ORDER
@@ -7076,13 +7357,15 @@ const clientBuildHorizonPolicyDefault = (
 
   return {
     ressourcesPct: { ...resources },
+    currencyTargets: clientDefaultCurrencyTargets(),
+    engagements: {},
     limites: Object.fromEntries(
       CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
         horizon.id,
         Object.fromEntries(
           classes.map((classe) => [
             classe,
-            clientDefaultHorizonLimitForClass(classe, horizon.id),
+            clientDefaultHorizonLimitForClass(classe, horizon.id, institutionType),
           ])
         ),
       ])
@@ -7102,7 +7385,8 @@ const clientLoadHorizonPolicy = (
 
   try {
     const saved = JSON.parse(
-      window.localStorage.getItem(CLIENT_HORIZON_POLICY_STORAGE_KEY) || '{}'
+      window.localStorage.getItem(`${CLIENT_HORIZON_POLICY_STORAGE_KEY}-${institutionType}`) ||
+      (institutionType === clientLoadInstitutionType() ? window.localStorage.getItem(CLIENT_HORIZON_POLICY_STORAGE_KEY) : null) || '{}'
     );
 
     return {
@@ -7110,6 +7394,9 @@ const clientLoadHorizonPolicy = (
         ...defaults.ressourcesPct,
         ...(saved?.ressourcesPct || {}),
       },
+      currencyTargets: Array.isArray(saved?.currencyTargets) ? saved.currencyTargets : defaults.currencyTargets,
+      engagements: saved?.engagements || {},
+      almSource: saved?.almSource,
       limites: Object.fromEntries(
         CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
           horizon.id,
@@ -7138,11 +7425,11 @@ const clientLoadHorizonPolicy = (
   }
 };
 
-const clientPersistHorizonPolicy = (policy) => {
+const clientPersistHorizonPolicy = (policy, type = clientLoadInstitutionType()) => {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(
-      CLIENT_HORIZON_POLICY_STORAGE_KEY,
+      `${CLIENT_HORIZON_POLICY_STORAGE_KEY}-${type}`,
       JSON.stringify(policy)
     );
   } catch {
@@ -7524,8 +7811,7 @@ const clientPlacementHorizonForPosition = (classe, instrument = '') => {
     classeNorm.includes('action') ||
     classeNorm.includes('immobilier') ||
     classeNorm.includes('infrastructure') ||
-    classeNorm.includes('private equity') ||
-    classeNorm.includes('non cot')
+    classeNorm.includes('private equity')
   ) {
     return 'long';
   }
@@ -7534,9 +7820,9 @@ const clientPlacementHorizonForPosition = (classe, instrument = '') => {
   if (classeNorm === 'fcp') return 'moyen';
 
   if (classeNorm.includes('obligation')) {
-    const yearMatch = String(instrument || '').match(/\b(20\d{2})\b/);
+    const yearMatch = String(instrument || '').match(/\b(20\d{2})\b/g);
     if (yearMatch) {
-      const maturityYear = Number(yearMatch[1]);
+      const maturityYear = Number(yearMatch[yearMatch.length - 1]);
       const currentYear = new Date().getFullYear();
       const years = maturityYear - currentYear;
       if (years <= 1) return 'court';
@@ -7548,6 +7834,12 @@ const clientPlacementHorizonForPosition = (classe, instrument = '') => {
 
   return 'moyen';
 };
+
+// Tolérance de surveillance des horizons, exprimée en points de pourcentage.
+// Les limites de placement restent inchangées (notamment les interdictions).
+const CLIENT_HORIZON_TOLERANCE_PTS = 1;
+const clientHorizonGapExceedsTolerance = (gapPct) =>
+  Math.abs(gapPct) > CLIENT_HORIZON_TOLERANCE_PTS + 1e-9;
 
 const clientBuildPlacementCompliance = ({
   portefeuilles = clientGetPortfolios(),
@@ -7667,7 +7959,7 @@ const clientBuildPlacementCompliance = ({
     const gapAmount = actualAmount - targetAmount;
     const gapPct = actualPct - resourcePct;
 
-    if (patrimoine > 0 && Math.abs(gapPct) >= 0.5) {
+    if (patrimoine > 0 && clientHorizonGapExceedsTolerance(gapPct)) {
       alerts.push({
         id: `horizon-balance-${horizon.id}`,
         type: gapAmount > 0 ? 'Dépassement' : 'Sous-allocation',
@@ -7779,7 +8071,7 @@ const clientBuildPlacementCompliance = ({
       );
       const bounds =
         horizonPolicy?.limites?.[horizon.id]?.[classe] ||
-        clientDefaultHorizonLimitForClass(classe, horizon.id);
+        clientDefaultHorizonLimitForClass(classe, horizon.id, institutionType);
       const minPct = Math.max(
         0,
         Math.min(100, Number(bounds?.min ?? 0))
@@ -7791,7 +8083,7 @@ const clientBuildPlacementCompliance = ({
       const currentPct =
         pocketAmount > 0 ? (amount / pocketAmount) * 100 : 0;
 
-      if (currentPct > maxPct + 0.01) {
+      if (currentPct > maxPct && (maxPct === 0 || clientHorizonGapExceedsTolerance(currentPct - maxPct))) {
         const correctionAmount =
           amount - (pocketAmount * maxPct) / 100;
         alerts.push({
@@ -7815,7 +8107,7 @@ const clientBuildPlacementCompliance = ({
             1
           )}%.`,
         });
-      } else if (currentPct < minPct - 0.01) {
+      } else if (currentPct < minPct && clientHorizonGapExceedsTolerance(minPct - currentPct)) {
         const correctionAmount =
           (pocketAmount * minPct) / 100 - amount;
         alerts.push({
@@ -40950,8 +41242,146 @@ function ClientBreadcrumb({ items }) {
   );
 }
 
+function ClientInstitutionCommitments({ type, policy, setPolicy, patrimoine, devise, onMessage }) {
+  const profile = clientAlmProfile(type);
+  const rows = policy?.engagements || {};
+  const fields = [...profile.out.map((label,i) => ({key:`out${i}`,label})), ...profile.incoming.map((label,i) => ({key:`in${i}`,label})), {key:'buffer',label:'Marge de sécurité supplémentaire'}];
+  const needs = CLIENT_PLACEMENT_HORIZONS.map(({id}) => clientAlmNeed(rows[id], type).need);
+  const complete = CLIENT_PLACEMENT_HORIZONS.every(({id}) => clientAlmIsEntered(rows[id], type));
+  const update = (id,key,value) => setPolicy((current) => ({...current, almSource: 'manual', engagements: {...current.engagements, [id]: {...current.engagements?.[id], [key]: value === '' ? '' : convertCurrency(clientAlmAmount(value),devise,'XOF')}}}));
+  const display = (value) => fmt(convertCurrency(value,'XOF',devise));
+  return <div className="p-4 rounded-2xl border mt-4" style={{borderColor:C.line,background:C.card}}>
+    <div className="flex justify-between gap-3 flex-wrap"><div><Eyebrow>Gestion actif-passif · {CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[type]?.label}</Eyebrow><div className="text-sm font-bold" style={{color:C.ink}}>{profile.title}</div></div><Badge tone={complete?'teal':'gold'}>{complete?'Hypothèses renseignées':'À renseigner'}</Badge></div>
+    <div className="flex items-center justify-between gap-2 mt-2 flex-wrap">
+      <span className="text-xs" style={{color:C.sub}}>{policy?.almSource === 'demo' ? 'Données fictives de démonstration, proportionnelles au patrimoine.' : 'Hypothèses saisies ou enregistrées par l’utilisateur ; à vérifier avant utilisation.'}</span>
+      <Btn tone="ghost" onClick={()=>{setPolicy(current=>clientAlmWithDemo({...current, almSource:'demo'},type,convertCurrency(patrimoine,devise,'XOF')));onMessage('Hypothèses fictives rechargées dans le brouillon. Validez pour les appliquer.');}}>Charger les données de simulation</Btn>
+    </div>
+    <p className="text-[10px] mt-2" style={{color:C.sub}}>Saisir les flux futurs par période non cumulative, en {devise}. Saisir 0 si aucun flux. Exclure les produits de cession du portefeuille déjà valorisé ; ne pas compter deux fois les marges. Montants nominaux, non actualisés. Pour les projections Assurance / Retraite, préciser la fin de la période long terme dans Perspectives financières et capacité de placement de la Vue consolidée.</p>
+    <div className="overflow-x-auto mt-3"><table className="w-full" style={{minWidth:680}}><thead><tr><Th>Hypothèses de flux ({devise})</Th>{CLIENT_PLACEMENT_HORIZONS.map(h=><Th key={h.id}>{h.label}</Th>)}</tr></thead><tbody>
+      {fields.map(field=><tr key={field.key} style={{borderTop:`1px solid ${C.line}`}}><Td>{field.label}</Td>{CLIENT_PLACEMENT_HORIZONS.map(h=><Td key={h.id}><input aria-label={`${field.label} ${h.label}`} type="number" min="0" step="any" placeholder="À saisir" className="w-full min-w-24 px-2 py-2 border rounded-lg text-xs" style={{borderColor:C.line,color:C.ink,background:C.card}} value={rows[h.id]?.[field.key] == null || rows[h.id][field.key] === '' ? '' : Number(convertCurrency(rows[h.id][field.key],'XOF',devise).toFixed(2))} onChange={e=>update(h.id,field.key,e.target.value)}/></Td>)}</tr>)}
+      <tr style={{background:'#F4F6FB'}}><Td className="font-bold">Besoin net à couvrir</Td>{CLIENT_PLACEMENT_HORIZONS.map((h,i)=><Td key={h.id} mono>{clientAlmIsEntered(rows[h.id],type)?display(needs[i]):'Non renseigné'}</Td>)}</tr>
+      <tr><Td>Couverture par la cible</Td>{CLIENT_PLACEMENT_HORIZONS.map((h,i)=><Td key={h.id} mono>{clientAlmIsEntered(rows[h.id],type) ? (needs[i] > 0 ? `${(convertCurrency(patrimoine,devise,'XOF') * Number(policy?.ressourcesPct?.[h.id] || 0) / needs[i]).toFixed(1)} %` : 'Aucun besoin') : '—'}</Td>)}</tr>
+    </tbody></table></div>
+    <div className="flex items-center justify-between gap-3 flex-wrap mt-3"><span className="text-[10px]" style={{color:C.sub}}>Le calcul affecte les besoins court et moyen terme, puis le solde des ressources au long terme. Il ne constitue pas une projection actuarielle ni un contrôle réglementaire.</span><Btn onClick={()=>{if(!complete){onMessage('Renseignez tous les flux, y compris les zéros.');return;} const shares=clientAlmResourceShares(needs.map(n=>convertCurrency(n,'XOF',devise)),patrimoine); if(!shares){onMessage('Les besoins dépassent les ressources ou ne peuvent être couverts avec cet arrondi. Révisez les hypothèses.');return;} setPolicy(current=>({...current,ressourcesPct:shares}));onMessage('Répartition calculée à partir des besoins ; le solde est affecté au long terme.');}}>Calculer les poches de ressources</Btn></div>
+  </div>;
+}
+
+function ClientCurrencyTargets({ policy, setPolicy, excluded, patrimoine, devise }) {
+  const rows = policy.currencyTargets || [];
+  const total = clientCurrencyTargetTotal(rows)/100;
+  const valid = clientCurrencyTargetsValid(rows, excluded);
+  const update = (index, patch) => setPolicy(current => ({...current, currencyTargets: current.currencyTargets.map((row,i) => i === index ? {...row,...patch} : row)}));
+  return <div className="rounded-2xl border p-4 mt-4" style={{borderColor:C.line,background:'#FAFBFD'}}>
+    <div className="flex justify-between items-start gap-3 flex-wrap">
+      <div><div className="text-sm font-bold" style={{color:C.ink}}>Répartition cible par devise</div>
+      <div className="text-[10px] mt-1" style={{color:C.sub}}>Pourcentage du patrimoine financier global, tous horizons confondus. Total obligatoire : 100 %.</div></div>
+      <Badge tone={valid?'teal':'coral'}>{total.toFixed(2)} / 100 %</Badge>
+    </div>
+    <div className="space-y-2 mt-3">
+      {rows.map((row,index) => <div key={index} className="flex items-center gap-3 flex-wrap">
+        <select aria-label={`Devise ${index+1}`} value={row.code} onChange={e=>update(index,{code:e.target.value})} className="flex-1 min-w-[180px] px-3 py-2 rounded-xl border text-xs" style={{borderColor:C.line,background:'#fff'}}>
+          <option value="">Choisir une devise</option>
+          {CLIENT_POLICY_CURRENCY_CODES.filter(code=>code===row.code || !rows.some((r,i)=>i!==index && r.code===code)).map(code=><option key={code} value={code}>{code} — {clientPolicyCurrencyName(code)}{excluded?.[code]===false?' (exclue)':''}</option>)}
+        </select>
+        <input aria-label={`Pourcentage devise ${index+1}`} type="number" min="0" max="100" step="0.01" value={row.pct} onChange={e=>update(index,{pct:e.target.value})} className="w-24 px-3 py-2 rounded-xl border text-xs" style={{borderColor:C.line}}/><span className="text-xs">%</span>
+        <span className="text-xs" style={{color:C.sub}}>{fmt(patrimoine*Number(row.pct||0)/100)} {devise}</span>
+        <button type="button" aria-label={`Supprimer devise ${index+1}`} onClick={()=>setPolicy(current=>({...current,currencyTargets:current.currencyTargets.filter((_,i)=>i!==index)}))}><X size={15}/></button>
+      </div>)}
+    </div>
+    <div className="flex items-center justify-between gap-3 mt-3"><Btn tone="ghost" onClick={()=>setPolicy(current=>({...current,currencyTargets:[...current.currencyTargets,{code:'',pct:0}]}))}>+ Ajouter une devise</Btn>
+      <span role="status" className="text-xs font-semibold" style={{color:valid?C.teal:C.coral}}>{valid?'Répartition valide':total!==100?`${Math.abs(100-total).toFixed(2)} % ${total<100?'à répartir':'en excès'}`:'Vérifiez les devises et les pourcentages'}</span></div>
+  </div>;
+}
+
+function ClientForecastControls({settings,update}) {
+  return <div className="flex flex-wrap items-end gap-3 mb-3">
+    <label className="text-xs">Période de projection<select className="block border rounded-lg p-2 text-xs" value={settings.months} onChange={e=>update({months:Number(e.target.value)})}>{CLIENT_FORECAST_PERIODS.filter(m=>m<=settings.longYears*12).map(m=><option key={m} value={m}>{m<12?`${m} mois`:`${m/12} an(s)`}</option>)}</select></label>
+    <label className="text-xs">Scénario<select className="block border rounded-lg p-2 text-xs" value={settings.scenario} onChange={e=>update({scenario:e.target.value})}><option value="prudent">Prudent · 80 %</option><option value="central">Central · {settings.recovery} %</option><option value="optimiste">Optimiste · 100 %</option></select></label>
+    <label className="text-xs">Recouvrement central (%)<input className="block border rounded-lg p-2 w-28 text-xs" type="number" min="0" max="100" value={settings.recovery} onChange={e=>update({recovery:Math.max(0,Math.min(100,Number(e.target.value)||0))})}/></label>
+    <label className="text-xs">Fin de projection long terme<select className="block border rounded-lg p-2 text-xs" value={settings.longYears} onChange={e=>{const longYears=Number(e.target.value);update({longYears,months:Math.min(settings.months,longYears*12)});}}>{[10,20,30].map(y=><option key={y} value={y}>{y} ans</option>)}</select></label>
+  </div>;
+}
+const CLIENT_FORECAST_INDICATOR_NOTES = {
+  "Encaissements bruts attendus": "Total des ressources externes attendues sur la période sélectionnée, avant application du taux de recouvrement : primes nettes et recouvrements de réassurance pour une assurance ; cotisations, dotations et transferts pour une CNSS.",
+  "Encaissements retenus": "Ressources prévisionnelles ajustées de leur probabilité de perception. Calcul : encaissements bruts × taux de recouvrement du scénario sélectionné (prudent, central ou optimiste).",
+  "Décaissements attendus": "Total des sorties de fonds prévues sur la période : sinistres, prestations, rachats et frais pour une assurance ; pensions, rentes, autres prestations et frais pour une CNSS. Aucun coefficient de recouvrement ne réduit ces engagements.",
+  "Solde net des flux": "Calcul : encaissements retenus − décaissements attendus. Un solde positif représente un excédent prévisionnel ; un solde nul, un équilibre ; un solde négatif, un besoin de financement.",
+  "Capacité prévisionnelle à échéance": "Excédent de trésorerie à la fin de la période, après couverture des engagements et de la réserve minimale. Calcul : max(0 ; liquidité disponible initiale + encaissements retenus − décaissements attendus − réserve à échéance). Ce montant, avant nouveaux placements, ne constitue pas une autorisation immédiate d’investir.",
+  "Déficit maximal après réserve": "Plus grande insuffisance de trésorerie par rapport à la réserve minimale, observée entre le départ et la fin de projection. Calcul : max(0 ; maximum des écarts réserve − trésorerie projetée à chaque mois, départ inclus). Un déficit temporaire peut exister malgré une capacité finale positive."
+};
+
+function ClientHorizonForecast({horizon:h,settings,target,devise}) {
+  if(!h) return null;
+  const imported=settings.institutionFlows;
+  const covered=!imported || h.covered===h.expected;
+  const money=v=>`${fmt(convertCurrency(v,'XOF',devise))} ${devise}`;
+  return <div className="border rounded-lg p-2 my-2" style={{borderColor:C.line}}>
+    <b>Flux prévisionnels · scénario {settings.scenario}</b>
+    <div className="my-1" style={{color:C.sub}}>{imported?`Flux mensuels importés · ${h.covered}/${h.expected} mois couverts`:'Hypothèses ALM sur l’ensemble de l’horizon.'}</div>
+    {covered?<>
+      <div>Encaissements retenus <ClientForecastIndicatorInfo label="Encaissements retenus" note="Total des encaissements bruts de l’horizon, multiplié par le taux de recouvrement du scénario." anchored /> : {money(h.incoming)}</div>
+      <div>Décaissements <ClientForecastIndicatorInfo label="Décaissements" note="Total des décaissements prévus sur l’ensemble de l’horizon, sans réduction liée au scénario." anchored /> : {money(h.out)}</div>
+      <div>Besoin ajusté <ClientForecastIndicatorInfo label="Besoin ajusté" note="Max(0 ; décaissements de l’horizon − encaissements retenus + réserve). La réserve est le maximum des réserves mensuelles importées, ou la réserve ALM de l’horizon en simulation." anchored /> : {money(h.need)}</div>
+      <div>Écart cible / besoin ajusté <ClientForecastIndicatorInfo label="Écart cible / besoin ajusté" note="Enveloppe cible de l’horizon − besoin ajusté de ce même horizon. Comparaison théorique, non assimilable à une liquidité disponible." anchored /> : {fmt(target-convertCurrency(h.need,'XOF',devise))} {devise}</div>
+    </>:<div className="mt-2" style={{color:C.sub}}>Données indisponibles : horizon non entièrement couvert par le fichier.</div>}
+  </div>;
+}
+
+function ClientForecastIndicatorInfo({label, note: customNote, anchored = false}) {
+  const note = customNote ?? CLIENT_FORECAST_INDICATOR_NOTES[label];
+  const id = useId();
+  return <span className="inline-flex shrink-0 group" style={{verticalAlign:'middle',position:anchored?'relative':undefined}}>
+    <button type="button" aria-label={`Explication : ${label}`} aria-describedby={id} className="inline-flex items-center justify-center rounded-full border cursor-help focus-visible:outline focus-visible:outline-2" style={{width:16,height:16,borderColor:C.indigo,color:C.indigo,fontSize:11,fontWeight:700,background:'transparent',lineHeight:1}}>i</button>
+    <span id={id} role="tooltip" className="absolute top-9 left-2 z-50 hidden group-hover:block group-focus-within:block rounded-lg shadow-lg p-3 text-xs font-normal normal-case" style={{...(anchored?{top:'calc(100% + 4px)',left:'auto',right:0}:{}),width:'min(280px, 70vw)',background:C.navy,color:'#fff',lineHeight:1.5,textAlign:'left',whiteSpace:'normal',overflowWrap:'break-word'}}>{note}</span>
+  </span>;
+}
+
+function ClientInstitutionFlowImport({type,settings,update}) {
+  const [message,setMessage]=useState('');
+  const [error,setError]=useState(false);
+  const data=settings.institutionFlows;
+  const handle=async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;try{
+    if(file.size>10*1024*1024)throw new Error('Fichier trop volumineux (10 Mo maximum).');
+    const parsed=clientFlowParse(XLSX.read(await file.arrayBuffer(),{type:'array'}),type);
+    clientFlowSave(type,parsed);update({institutionFlows:parsed});setError(false);setMessage('Import validé. Vérifiez la concordance avec la date des liquidités SGI.');
+  }catch(err){setError(true);setMessage(err.message||'Import impossible.');}};
+  return <div className="border rounded-xl p-3 mb-3" style={{borderColor:C.line}}>
+    <div className="text-sm font-semibold">Données financières de l’institution</div>
+    <div className="text-xs my-2" style={{color:C.sub}}>Flux externes historiques et prévisionnels détaillés par rubrique, distincts des flux SGI. Données agrégées en XOF. Conservation limitée à la session du navigateur.</div>
+    <div className="flex gap-2 flex-wrap items-center"><Btn tone="ghost" onClick={()=>clientFlowDownload(type)}>Télécharger le modèle Excel</Btn><label className="text-xs font-semibold cursor-pointer" style={{color:C.indigo}}>Importer le fichier complété<input type="file" accept=".xlsx" className="block text-xs" onChange={handle}/></label>{data&&<Btn tone="ghost" onClick={()=>{clientFlowSave(type,null);update({institutionFlows:null});setMessage('Import retiré : retour aux hypothèses ALM.');setError(false);}}>Retirer les données importées</Btn>}</div>
+    {message&&<div role="status" className="text-xs mt-2" style={{color:error?C.coral:C.teal}}>{message}</div>}
+    {data&&<div className="mt-3 text-xs"><b>{data.institution} · Référence {clientFlowMonthLabel(data.base)}</b><div>{data.history.length} mois historiques · {data.future.length} mois prévisionnels. Au-delà de la couverture, projection indisponible.</div><div className="mt-2 font-semibold">Historique des flux externes (XOF)</div><div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Année</th><th>Mois</th><th>Encaissements</th><th>Décaissements</th><th>Solde</th></tr></thead><tbody>{[...new Set(data.history.map(r=>Math.floor(r.month/12)))].map(y=>{const rows=data.history.filter(r=>Math.floor(r.month/12)===y),incoming=rows.reduce((a,r)=>a+r.gross,0),out=rows.reduce((a,r)=>a+r.out,0);return <tr key={y}><td>{y}</td><td>{rows.length}</td><td>{fmt(incoming)}</td><td>{fmt(out)}</td><td style={{color:incoming<out?C.coral:C.teal}}>{fmt(incoming-out)}</td></tr>;})}</tbody></table></div></div>}
+  </div>;
+}
+function ClientForecastSummary({forecast,devise,settings,update,goClient,compact=false,source,type}) {
+  const money=v=>`${fmt(convertCurrency(v,'XOF',devise))} ${devise}`;
+  return <Card className="p-4" style={{borderColor:'#D8DFEF'}}>
+    <div className="flex justify-between gap-2 flex-wrap mb-3"><div><Eyebrow>Perspectives financières et capacité de placement</Eyebrow><div className="text-xs" style={{color:C.sub}}>Projection distincte du patrimoine détenu · {source==='import'?'Échéancier institutionnel importé':source==='demo'?'Hypothèses fictives':'Hypothèses saisies'} · flux externes uniquement</div></div></div>
+    {!compact&&<>
+      <div className="flex items-center justify-between gap-2 flex-wrap mb-3 text-xs" style={{color:C.sub}}>
+        <span>{settings.institutionFlows ? `Flux institutionnels importés · ${settings.institutionFlows.institution} · ${settings.institutionFlows.history.length} mois historiques / ${settings.institutionFlows.future.length} mois prévisionnels` : 'Aucun fichier institutionnel importé. Projection fondée sur les hypothèses ALM.'}</span>
+        <Btn tone="ghost" onClick={()=>goClient('client-portfolios')}>Gérer les données institutionnelles →</Btn>
+      </div>
+      <ClientForecastControls settings={settings} update={update}/>
+    </>}
+    {!forecast?<div className="text-xs" style={{color:C.coral}}>Projection indisponible : compléter les hypothèses ALM ou choisir une période couverte par les données importées.</div>:<>
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">{[['Encaissements bruts attendus',forecast.gross],['Encaissements retenus',forecast.incoming],['Décaissements attendus',forecast.out],['Solde net des flux',forecast.incoming-forecast.out],['Capacité prévisionnelle à échéance',forecast.capacity],['Déficit maximal après réserve',forecast.deficit]].map(([label,v])=><div key={label} className="relative border rounded-xl p-3" style={{borderColor:C.line}}><div className="text-[10px] flex items-center gap-1.5" style={{color:C.sub}}><span>{label}</span><ClientForecastIndicatorInfo label={label}/></div><div className="text-sm font-bold" style={{...F_MONO,color:label.startsWith('Déficit')&&v>0||v<0?C.coral:C.ink}}>{money(v)}</div></div>)}</div>
+      <div className="text-[10px] mt-2" style={{color:C.sub}}>À {settings.months} mois, avant nouveaux placements. La trésorerie initiale est nette des réservations d’ordres ; aucun remboursement de titres déjà détenus n’est ajouté automatiquement. {settings.institutionFlows?"Flux mensuels importés, sans rendement ni variation de change.":"Les flux sont répartis uniformément dans chaque horizon, sans rendement ni variation de change."} Réserve minimale selon l’horizon. Une capacité finale positive ne garantit pas la liquidité intermédiaire.</div>
+    </>}
+  </Card>;
+}
+function ClientForecastReadOnly({portefeuilles,orders=[],devise,goClient}) {
+  const type=clientLoadInstitutionType();
+  if(!clientHasForecast(type))return null;
+  const settings={...clientLoadForecastSettings(type),institutionFlows:clientFlowLoad(type)};
+  const policy=clientLoadHorizonPolicy(type);
+  const forecast=clientForecastInputs(portefeuilles,orders,type,policy,settings);
+  return <ClientForecastSummary forecast={forecast} devise={devise} settings={settings} source={settings.institutionFlows?'import':clientAlmWithDemo(policy,type,portefeuilles.reduce((a,p)=>a+clientPortfolioValueIn(p,'XOF'),0)).almSource} goClient={goClient} compact/>;
+}
+
 function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   const portefeuilles = clientGetPortfolios();
+  const patrimoineAlmXof = portefeuilles.reduce((sum, p) => sum + clientPortfolioValueIn(p, 'XOF'), 0);
   const nombreSgi = new Set(
     portefeuilles.map((portefeuille) => portefeuille.sgi)
   ).size;
@@ -40994,6 +41424,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
   const [typeInstitution, setTypeInstitution] = useState(() =>
     clientLoadInstitutionType()
   );
+  const [forecastSettings, updateForecastSettings] = useClientForecastSettings(typeInstitution);
   const [typeInstitutionBrouillon, setTypeInstitutionBrouillon] = useState(() =>
     clientLoadInstitutionType()
   );
@@ -41090,6 +41521,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     CLIENT_INSTITUTION_ASSET_CLASS_PRESETS.general;
 
   const politiqueHorizonsNormalisee = {
+    engagements: clientAlmWithDemo(politiqueHorizons, typeInstitution, patrimoineAlmXof).engagements,
+    almSource: clientAlmWithDemo(politiqueHorizons, typeInstitution, patrimoineAlmXof).almSource,
     ressourcesPct: {
       court: Number(politiqueHorizons?.ressourcesPct?.court || 0),
       moyen: Number(politiqueHorizons?.ressourcesPct?.moyen || 0),
@@ -41098,6 +41531,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     limites: politiqueHorizons?.limites || {},
   };
 
+  const forecast = clientHasForecast(typeInstitution) ? clientForecastInputs(portefeuilles, orders, typeInstitution, politiqueHorizonsNormalisee, forecastSettings) : null;
   const totalRessourcesHorizons = CLIENT_PLACEMENT_HORIZONS.reduce(
     (somme, horizon) =>
       somme +
@@ -41107,7 +41541,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
   const limiteHorizonBrouillon = (horizonId, classe) =>
     politiqueHorizonsBrouillon?.limites?.[horizonId]?.[classe] ||
-    clientDefaultHorizonLimitForClass(classe, horizonId);
+    clientDefaultHorizonLimitForClass(classe, horizonId, typeInstitutionBrouillon);
 
   const mettreAJourRessourceHorizon = (horizonId, value) => {
     setPolitiqueHorizonsBrouillon((current) => ({
@@ -41128,7 +41562,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           ...(current?.limites?.[horizonId] || {}),
           [classe]: {
             ...(current?.limites?.[horizonId]?.[classe] ||
-              clientDefaultHorizonLimitForClass(classe, horizonId)),
+              clientDefaultHorizonLimitForClass(classe, horizonId, typeInstitutionBrouillon)),
             [borne]: value,
           },
         },
@@ -41965,11 +42399,13 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         const pocheMontant = (patrimoine * ressourcePct) / 100;
         const borne =
           politiqueHorizonsNormalisee.limites?.[horizon.id]?.[part.name] ||
-          clientDefaultHorizonLimitForClass(part.name, horizon.id);
+          clientDefaultHorizonLimitForClass(part.name, horizon.id, typeInstitution);
         const minimumPct = Number(borne?.min || 0);
         const maximumPct = Number(borne?.max ?? 100);
         const enveloppeMax = (pocheMontant * maximumPct) / 100;
         const enveloppeMin = (pocheMontant * minimumPct) / 100;
+        const dejaInvesti = Number(conformitePolitiquePlacement.horizonByClass?.[horizon.id]?.[part.name] || 0);
+        const margeHorizon = Math.max(0,enveloppeMax-dejaInvesti);
 
         return [
           horizon.id,
@@ -41981,6 +42417,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
             maximumPct,
             enveloppeMin,
             enveloppeMax,
+            margeHorizon,
           },
         ];
       })
@@ -41999,7 +42436,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         limiteHorizonPct: capaciteHorizon?.maximumPct ?? 100,
         enveloppeHorizonMax: capaciteHorizon?.enveloppeMax || 0,
         eligibleHorizon:
-          Number(capaciteHorizon?.maximumPct || 0) > 0 &&
+          Number(capaciteHorizon?.margeHorizon || 0) > 0 && Number(part.marge || 0) > 0 &&
           critereAutorise('classesActifs', part.name),
       };
     });
@@ -42372,7 +42809,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         classesActifsDetectees
       )
     );
-    setPolitiqueHorizonsBrouillon(politiqueChargee);
+    setPolitiqueHorizonsBrouillon(clientAlmWithDemo(politiqueChargee, typeInstitution, patrimoineAlmXof));
     setClassesActifsPersonnaliseesBrouillon([
       ...classesActifsPersonnalisees,
     ]);
@@ -42453,7 +42890,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           horizon.id,
           {
             ...(current?.limites?.[horizon.id] || {}),
-            [classe]: clientDefaultHorizonLimitForClass(classe, horizon.id),
+            [classe]: clientDefaultHorizonLimitForClass(classe, horizon.id, typeInstitutionBrouillon),
           },
         ])
       ),
@@ -42527,24 +42964,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       },
     }));
 
-    const presetRessources =
-      CLIENT_HORIZON_RESOURCE_PRESETS[type] ||
-      CLIENT_HORIZON_RESOURCE_PRESETS.general;
-    setPolitiqueHorizonsBrouillon((current) => ({
-      ressourcesPct: { ...presetRessources },
-      limites: Object.fromEntries(
-        CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
-          horizon.id,
-          Object.fromEntries(
-            nextClasses.map((classe) => [
-              classe,
-              current?.limites?.[horizon.id]?.[classe] ||
-                clientDefaultHorizonLimitForClass(classe, horizon.id),
-            ])
-          ),
-        ])
-      ),
-    }));
+    setPolitiqueHorizonsBrouillon(clientAlmWithDemo(clientLoadHorizonPolicy(type, nextClasses), type, patrimoineAlmXof));
+    setHorizonParametrageActif('court');
 
     setMessageValidationParametrage(
       `Liste proposée « ${preset.label} » chargée : ${nextClasses.length} classe(s), y compris vos classes détenues et personnalisées.`
@@ -42553,6 +42974,10 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
   const validerParametrage = () => {
     setMessageValidationParametrage('');
+    if (!clientCurrencyTargetsValid(politiqueHorizonsBrouillon.currencyTargets, criteresBrouillon.devises)) {
+      setMessageValidationParametrage('Impossible de valider : choisissez des devises distinctes et autorisées, avec des pourcentages de 0 à 100 (deux décimales maximum) totalisant exactement 100 %.');
+      return;
+    }
 
     const totalRessources = CLIENT_PLACEMENT_HORIZONS.reduce(
       (somme, horizon) =>
@@ -42561,7 +42986,10 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       0
     );
 
-    if (Math.abs(totalRessources - 100) > 0.01) {
+    if (CLIENT_PLACEMENT_HORIZONS.some(({id}) => {
+      const value = politiqueHorizonsBrouillon?.ressourcesPct?.[id];
+      return value === '' || value == null || !Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 100;
+    }) || Math.abs(totalRessources - 100) > 0.01) {
       setMessageValidationParametrage(
         `Impossible de valider : la répartition des ressources Court / Moyen / Long terme doit totaliser 100 % (actuellement ${totalRessources.toFixed(1)} %).`
       );
@@ -42584,6 +43012,15 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       return;
     }
 
+    const impossible = CLIENT_PLACEMENT_HORIZONS.find(({id}) => {
+      if (Number(politiqueHorizonsBrouillon.ressourcesPct[id]) === 0) return false;
+      const bounds = classesActifsParametrage.map((classe) => limiteHorizonBrouillon(id, classe));
+      return bounds.some(({min,max}) => !Number.isFinite(Number(min)) || !Number.isFinite(Number(max)) || Number(min) < 0 || Number(max) > 100) || bounds.reduce((sum,b) => sum + Number(b.min),0) > 100.0001 || bounds.reduce((sum,b) => sum + Number(b.max),0) < 99.9999;
+    });
+    if (impossible) {
+      setMessageValidationParametrage(`Bornes irréalisables pour ${impossible.label} : somme des minimums ≤ 100 % et somme des maximums ≥ 100 %.`);
+      return;
+    }
     const incoherence = classesActifsParametrage.find(
       (classe) =>
         Number(minimumsBrouillon[classe] || 0) >
@@ -42615,6 +43052,9 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     });
 
     const nextPolitiqueHorizons = {
+      currencyTargets: politiqueHorizonsBrouillon.currencyTargets.map(row => ({code:row.code, pct:Number(row.pct)})),
+      engagements: politiqueHorizonsBrouillon?.engagements || {},
+      almSource: politiqueHorizonsBrouillon?.almSource || 'manual',
       ressourcesPct: Object.fromEntries(
         CLIENT_PLACEMENT_HORIZONS.map((horizon) => [
           horizon.id,
@@ -42692,7 +43132,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
     );
     clientPersistAllocationMinimums(nextMinimums);
     clientPersistAllocationLimits(nextMaximums);
-    clientPersistHorizonPolicy(nextPolitiqueHorizons);
+    clientPersistHorizonPolicy(nextPolitiqueHorizons, typeInstitutionBrouillon);
     clientPersistInvestmentCriteria(nextCriteria);
 
     setMessageValidationParametrage(
@@ -42979,6 +43419,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         </Card>
       </div>
 
+      {clientHasForecast(typeInstitution)&&<ClientForecastSummary forecast={forecast} devise={devise} settings={forecastSettings} update={updateForecastSettings} goClient={goClient} source={forecastSettings.institutionFlows?'import':politiqueHorizonsNormalisee.almSource} type={typeInstitution}/>}
       <div className="grid grid-cols-3 gap-4">
         <Card className="col-span-2 p-0 overflow-hidden">
           <div className="p-4 flex items-center justify-between">
@@ -43148,11 +43589,83 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
             )}
           </div>
         </Card>
-
-
-    
         </div>
       </div>
+
+      <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <Eyebrow>Politique de placement · horizons de ressources</Eyebrow>
+            <div className="text-sm font-bold" style={{ color: C.ink }}>
+              {CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[typeInstitution]?.label} · Ressources Court / Moyen / Long terme
+            </div>
+            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+              Ressources cibles, engagements saisis et placements détenus par horizon estimé. Les horizons des positions sont indicatifs, non des affectations comptables certifiées.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="text-[10px] font-semibold"
+            style={{ color: C.indigo }}
+            onClick={ouvrirParametrage}
+          >
+            Modifier la politique →
+          </button>
+        </div>
+        <div className="mt-3 p-3 rounded-xl border" style={{borderColor:C.line}}>
+          <div className="text-xs font-bold" style={{color:C.ink}}>Allocation cible par devise · patrimoine global</div>
+          <div className="flex flex-wrap gap-3 mt-2">{(politiqueHorizons.currencyTargets || []).map(row=><div key={row.code} className="text-xs" style={{color:C.sub}}><b style={{color:C.ink}}>{row.code} · {Number(row.pct).toFixed(2)} %</b> — {fmt(patrimoine*Number(row.pct)/100)} {devise}</div>)}</div>
+        </div>
+        <div className="grid grid-cols-3 gap-3 mt-3">
+          {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
+            const pct = Number(
+              politiqueHorizonsNormalisee.ressourcesPct[horizon.id] || 0
+            );
+            return (
+              <div
+                key={horizon.id}
+                className="p-3 rounded-xl border"
+                style={{ borderColor: C.line, background: '#FAFBFD' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold" style={{ color: C.ink }}>
+                    {horizon.label}
+                  </span>
+                  <Badge tone={horizon.id === 'court' ? 'teal' : horizon.id === 'moyen' ? 'gold' : 'navy'}>
+                    {pct.toFixed(2)} %
+                  </Badge>
+                </div>
+                <div className="text-[9px] mt-1 font-semibold" style={{ color: C.gold }}>
+                  {horizon.plage}
+                </div>
+                <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                  Enveloppe cible <ClientForecastIndicatorInfo label={"Enveloppe cible"} note={"Montant théorique des ressources affectées à cet horizon selon la politique de placement. Calcul : patrimoine consolidé × pourcentage cible de cet horizon."} anchored /> : {fmt(Math.round((patrimoine * pct) / 100))} {devise}
+                </div>
+                <div className="text-[10px] mt-2" style={{color:C.sub}}>{clientAlmProfile(typeInstitution).context[CLIENT_PLACEMENT_HORIZONS.indexOf(horizon)]}</div>
+                {(() => {
+                  const row = politiqueHorizonsNormalisee.engagements?.[horizon.id];
+                  const entered = clientAlmIsEntered(row,typeInstitution);
+                  const need = convertCurrency(clientAlmNeed(row,typeInstitution).need,'XOF',devise);
+                  const target = patrimoine*pct/100;
+                  const actual = conformitePolitiquePlacement.horizonSummary.find(h=>h.id===horizon.id)?.actualAmount || 0;
+                  return <div className="mt-3 space-y-1 text-[10px]" style={{color:C.ink}}>
+                    {politiqueHorizonsNormalisee.almSource === 'demo' && <div style={{color:C.sub}}>Hypothèses fictives · simulation</div>}
+                    {forecast&&<ClientHorizonForecast key={`${typeInstitution}-${horizon.id}`} horizon={forecast.horizons.find(item=>item.id===horizon.id)} settings={forecastSettings} target={target} devise={devise} />}
+                    <div>Besoin net <ClientForecastIndicatorInfo label={"Besoin net"} note={"Besoin de financement issu des hypothèses ALM renseignées dans la politique de placement, avant ajustement par le scénario. Calcul : max(0 ; décaissements − encaissements bruts + marge de sécurité)."} anchored /> : <b>{entered ? `${fmt(need)} ${devise}` : 'Non renseigné'}</b></div>
+                    <div>Écart cible / besoin <ClientForecastIndicatorInfo label={"Écart cible / besoin"} note={"Enveloppe cible − besoin net ALM. Positif : cible supérieure au besoin ; négatif : ressources cibles insuffisantes ; nul : équilibre. Ne mesure pas la liquidité réelle."} anchored /> : <b style={{color:target>=need?C.teal:C.coral}}>{entered?`${fmt(target-need)} ${devise}`:'—'}</b></div>
+                    <div>Taux de couverture cible <ClientForecastIndicatorInfo label={"Taux de couverture cible"} note={"Enveloppe cible ÷ besoin net ALM × 100. Au-dessus de 100 % : cible supérieure au besoin ; en dessous : couverture théorique insuffisante. Si le besoin est nul, le ratio ne s’applique pas. Ce ratio ne mesure pas la couverture effective par les actifs."} anchored /> : <b style={{color:entered && target<need?C.coral:C.teal}}>{!entered?'—':need>0?`${(target/need*100).toFixed(1)} %`:'Aucun besoin'}</b></div>
+                    <div>Placements estimés <ClientForecastIndicatorInfo label={"Placements estimés"} note={"Somme des montants des positions attribuées à cet horizon dans le calcul de conformité de la politique. Ce montant estimé ne correspond pas nécessairement à des liquidités mobilisables à cette échéance."} anchored /> : <b>{fmt(actual)} {devise}</b></div>
+                    <div>Écart placements / cible <ClientForecastIndicatorInfo label={"Écart placements / cible"} note={"Placements estimés − enveloppe cible. Positif : allocation supérieure à la cible ; négatif : allocation inférieure ; nul : alignement. La couleur indique le signe, sans remplacer les contrôles de conformité et leur tolérance."} anchored /> : <b style={{color:actual<target?C.coral:actual>target?C.teal:C.sub}}>{fmt(actual-target)} {devise}</b></div>
+                    <div className="mt-2 pt-2" style={{borderTop:`1px solid ${C.line}`}}><b>Composition des placements</b></div>
+                    {Object.entries(conformitePolitiquePlacement.horizonByClass[horizon.id] || {}).filter(([,amount])=>amount>0).sort((a,b)=>b[1]-a[1]).map(([classe,amount])=><div key={classe} className="flex justify-between gap-2"><span>{classe}</span><span style={F_MONO}>{fmt(amount)} · {actual>0?(amount/actual*100).toFixed(1):'0'}%</span></div>)}
+                    {actual===0&&<div>Aucun placement identifié.</div>}
+                  </div>;
+                })()}
+              </div>
+            );
+          })}
+        </div>
+      </Card>
 
       <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div className="p-4 flex items-start justify-between gap-4 flex-wrap">
@@ -44212,57 +44725,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         </Card>
       )}
 
-      <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div>
-            <Eyebrow>Politique de placement · horizons de ressources</Eyebrow>
-            <div className="text-sm font-bold" style={{ color: C.ink }}>
-              Ressources Court / Moyen / Long terme
-            </div>
-            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
-              Répartition active utilisée par le moteur d&apos;opportunités et le contrôle du mandat.
-            </div>
-          </div>
-          <button
-            type="button"
-            className="text-[10px] font-semibold"
-            style={{ color: C.indigo }}
-            onClick={ouvrirParametrage}
-          >
-            Modifier la politique →
-          </button>
-        </div>
-        <div className="grid grid-cols-3 gap-3 mt-3">
-          {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
-            const pct = Number(
-              politiqueHorizonsNormalisee.ressourcesPct[horizon.id] || 0
-            );
-            return (
-              <div
-                key={horizon.id}
-                className="p-3 rounded-xl border"
-                style={{ borderColor: C.line, background: '#FAFBFD' }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold" style={{ color: C.ink }}>
-                    {horizon.label}
-                  </span>
-                  <Badge tone={horizon.id === 'court' ? 'teal' : horizon.id === 'moyen' ? 'gold' : 'navy'}>
-                    {pct.toFixed(0)} %
-                  </Badge>
-                </div>
-                <div className="text-[9px] mt-1 font-semibold" style={{ color: C.gold }}>
-                  {horizon.plage}
-                </div>
-                <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-                  ≈ {fmt(Math.round((patrimoine * pct) / 100))} {devise}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </Card>
 
+      {forecast&&<Card className="p-4"><Eyebrow>Capacité immédiate et future</Eyebrow><div className="grid grid-cols-2 gap-3 mt-2"><div><div className="text-xs">Liquidité disponible actuelle</div><b>{fmt(liquiditeDisponible)} {devise}</b></div><div><div className="text-xs">Excédent projeté à {forecastSettings.months} mois après réserve</div><b>{fmt(convertCurrency(forecast.capacity,'XOF',devise))} {devise}</b></div></div><div className="text-xs mt-2" style={{color:C.sub}}>Les opportunités futures sont uniquement à étudier ; aucune IOI n’est autorisée sur cette base. Examiner la trésorerie intermédiaire et les limites avant programmation.</div></Card>}
       <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div
           className="p-5 flex items-start justify-between gap-4 flex-wrap"
@@ -44807,7 +45271,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                       >
                         {Object.entries(
                           CLIENT_INSTITUTION_ASSET_CLASS_PRESETS
-                        ).map(([id, profil]) => (
+                        ).filter(([id]) => id !== 'banque').map(([id, profil]) => (
                           <option key={id} value={id}>
                             {profil.label}
                           </option>
@@ -44952,6 +45416,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                   </Badge>
                 </div>
 
+                <ClientInstitutionCommitments type={typeInstitutionBrouillon} policy={politiqueHorizonsBrouillon} setPolicy={setPolitiqueHorizonsBrouillon} patrimoine={patrimoine} devise={devise} onMessage={setMessageValidationParametrage} />
+                <ClientCurrencyTargets policy={politiqueHorizonsBrouillon} setPolicy={setPolitiqueHorizonsBrouillon} excluded={criteresBrouillon.devises} patrimoine={patrimoine} devise={devise} />
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 mt-4">
                   {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
                     const active = horizonParametrageActif === horizon.id;
@@ -44979,11 +45445,11 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                             </div>
                           </div>
                           <Badge tone={active ? 'navy' : 'slate'}>
-                            {pct.toFixed(0)} % ressources
+                            {pct.toFixed(2)} % ressources
                           </Badge>
                         </div>
                         <div className="text-[9px] mt-2" style={{ color: C.sub }}>
-                          {horizon.description}
+                          {clientAlmProfile(typeInstitutionBrouillon).context[CLIENT_PLACEMENT_HORIZONS.indexOf(horizon)]}
                         </div>
                       </button>
                     );
@@ -45019,7 +45485,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                             type="number"
                             min="0"
                             max="100"
-                            step="1"
+                            step="0.01"
                             value={
                               politiqueHorizonsBrouillon?.ressourcesPct?.[
                                 horizon.id
@@ -45546,10 +46012,10 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                     )
                   );
                   setPolitiqueHorizonsBrouillon(
-                    clientBuildHorizonPolicyDefault(
+                    clientAlmWithDemo(clientBuildHorizonPolicyDefault(
                       typeInstitutionBrouillon,
                       classesReset
-                    )
+                    ), typeInstitutionBrouillon, patrimoineAlmXof)
                   );
                   setHorizonParametrageActif('court');
                   setCriteresBrouillon({
@@ -45575,6 +46041,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
                 <button
                   type="button"
                   onClick={validerParametrage}
+                  disabled={!clientCurrencyTargetsValid(politiqueHorizonsBrouillon.currencyTargets, criteresBrouillon.devises)}
                   className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold shadow-sm"
                   style={{
                     background: C.navy,
@@ -45682,7 +46149,7 @@ const CLIENT_PLACEMENT_COMMITTEE_STORAGE_KEY =
 
 const clientLoadPlacementCommittee = () => {
   if (typeof window === 'undefined') {
-    return { decisions: {}, seances: [] };
+    return { decisions: {}, seances: [], agenda: [] };
   }
   try {
     const saved = JSON.parse(
@@ -45696,9 +46163,10 @@ const clientLoadPlacementCommittee = () => {
           ? saved.decisions
           : {},
       seances: Array.isArray(saved?.seances) ? saved.seances : [],
+      agenda: Array.isArray(saved?.agenda) ? saved.agenda : [],
     };
   } catch {
-    return { decisions: {}, seances: [] };
+    return { decisions: {}, seances: [], agenda: [] };
   }
 };
 
@@ -45714,55 +46182,117 @@ const clientPersistPlacementCommittee = (payload) => {
   }
 };
 
-function ClientPlacementCommittee({ goClient, devise }) {
+function ClientPlacementCommittee({ goClient, devise, orders = [] }) {
   const portefeuilles = clientGetPortfolios();
-  const [onglet, setOnglet] = useState('alertes');
+  const [onglet, setOnglet] = useState('seance');
   const [stockage, setStockage] = useState(() =>
     clientLoadPlacementCommittee()
   );
   const [message, setMessage] = useState('');
-  const [commentaireSeance, setCommentaireSeance] = useState('');
+  const dateAujourdhui = new Date().toISOString().slice(0, 10);
+
+  const [seance, setSeance] = useState(() => ({
+    titre: 'Comité de placement périodique',
+    date: dateAujourdhui,
+    heure: '10:00',
+    institution: 'Institutionnel',
+    president: 'Président du comité',
+    rapporteur: 'Secrétaire / Rapporteur',
+    objet:
+      'Arbitrage de la trésorerie, couverture des engagements et allocation des ressources à court, moyen et long terme.',
+    commentaires: '',
+  }));
+
   const [participants, setParticipants] = useState([
-    {
-      id: 'placement-p1',
-      nom: 'Président du comité',
-      fonction: 'Présidence',
-      present: true,
-    },
-    {
-      id: 'placement-p2',
-      nom: 'Direction financière',
-      fonction: 'Finance',
-      present: true,
-    },
-    {
-      id: 'placement-p3',
-      nom: 'Responsable des placements',
-      fonction: 'Placements',
-      present: true,
-    },
-    {
-      id: 'placement-p4',
-      nom: 'Actuariat / ALM',
-      fonction: 'ALM / engagements',
-      present: true,
-    },
-    {
-      id: 'placement-p5',
-      nom: 'Risques & conformité',
-      fonction: 'Contrôle',
-      present: false,
-    },
+    { id: 'placement-p1', nom: 'Président du comité', fonction: 'Présidence', present: true },
+    { id: 'placement-p2', nom: 'Direction financière / Trésorerie', fonction: 'Trésorerie', present: true },
+    { id: 'placement-p3', nom: 'Responsable des placements', fonction: 'Placements', present: true },
+    { id: 'placement-p4', nom: 'Actuariat / ALM / Engagements', fonction: 'ALM', present: true },
+    { id: 'placement-p5', nom: 'Risques & conformité', fonction: 'Contrôle indépendant', present: false },
+    { id: 'placement-p6', nom: 'Direction générale', fonction: 'Direction', present: false },
   ]);
 
-  const conformite = clientBuildPlacementCompliance({
-    portefeuilles,
-    devise,
+  const [agenda, setAgenda] = useState(() => {
+    if (Array.isArray(stockage.agenda) && stockage.agenda.length) {
+      return stockage.agenda.map((point) => ({
+        documentsAssocies: [],
+        discussions: [],
+        votes: {},
+        rapporteur: '',
+        ...point,
+        ...(point.id === 'placement-agenda-1' && !point.ordreDuJourAdopte && point.statut === 'Traité'
+          ? { statut: 'À traiter', termineAt: null } : {}),
+      }));
+    }
+    return [
+      { id: 'placement-agenda-1', titre: 'Validation du quorum et adoption de l’ordre du jour', duree: 10, statut: 'À traiter', conclusion: '', rapporteur: 'Secrétaire / Rapporteur', documentsAssocies: [], discussions: [], votes: {} },
+      { id: 'placement-agenda-2', titre: 'Situation de trésorerie et prévisions de flux', duree: 20, statut: 'À traiter', conclusion: '', rapporteur: 'Direction financière / Trésorerie', documentsAssocies: [], discussions: [], votes: {} },
+      { id: 'placement-agenda-3', titre: 'Analyse des engagements et besoins de liquidité par horizon', duree: 25, statut: 'À traiter', conclusion: '', rapporteur: 'Actuariat / ALM / Engagements', documentsAssocies: [], discussions: [], votes: {} },
+      { id: 'placement-agenda-4', titre: 'Examen des contraintes ALM, risques et limites de placement', duree: 20, statut: 'À traiter', conclusion: '', rapporteur: 'Risques & conformité', documentsAssocies: [], discussions: [], votes: {} },
+      { id: 'placement-agenda-5', titre: 'Arbitrages de placement et validation du plan de suivi', duree: 25, statut: 'À traiter', conclusion: '', rapporteur: 'Responsable des placements', documentsAssocies: [], discussions: [], votes: {} },
+    ];
   });
+
+  const [nouveauPointAgenda, setNouveauPointAgenda] = useState({ titre: '', duree: 15, rapporteur: '' });
+  const [pointAgendaOuvert, setPointAgendaOuvert] = useState('placement-agenda-1');
+  const [auteurChatOrdreDuJour, setAuteurChatOrdreDuJour] = useState('placement-p1');
+  const [messageChatOrdreDuJour, setMessageChatOrdreDuJour] = useState('');
+  const [propositionModificationOrdreDuJour, setPropositionModificationOrdreDuJour] =
+    useState({
+      type: 'ajout',
+      pointId: '',
+      titre: '',
+      duree: 15,
+      justification: '',
+    });
+
+  const [documentAgendaDrafts, setDocumentAgendaDrafts] = useState({});
+  const [discussionAgendaDrafts, setDiscussionAgendaDrafts] = useState({});
+  const [commentaires, setCommentaires] = useState({});
+  const conformite = clientBuildPlacementCompliance({ portefeuilles, devise });
+
+  useEffect(() => {
+    clientPersistPlacementCommittee({ ...stockage, agenda });
+  }, [agenda]);
 
   const presents = participants.filter((item) => item.present).length;
   const quorumRequis = Math.floor(participants.length / 2) + 1;
   const quorumAtteint = presents >= quorumRequis;
+
+  let minutesPlacementPlanifiees = comiteMinutes(seance.heure);
+  const agendaPlacementPlanifie = agenda.map((point, index) => {
+    const debut = comiteHeure(minutesPlacementPlanifiees);
+    const duree = Math.min(240, Math.max(5, Number(point.duree || 10)));
+    minutesPlacementPlanifiees += duree;
+    return {
+      ...point,
+      index,
+      debut,
+      fin: comiteHeure(minutesPlacementPlanifiees),
+      duree,
+    };
+  });
+  const dureePlacementPrevue = agendaPlacementPlanifie.reduce(
+    (somme, point) => somme + point.duree,
+    0
+  );
+  const pointsPlacementTermines = agendaPlacementPlanifie.filter(
+    (point) => point.statut === 'Traité'
+  ).length;
+  const pointPlacementSelectionne =
+    agendaPlacementPlanifie.find((point) => point.id === pointAgendaOuvert) ||
+    agendaPlacementPlanifie[0] ||
+    null;
+
+  useEffect(() => {
+    if (!agendaPlacementPlanifie.length) return;
+    if (!agendaPlacementPlanifie.some((point) => point.id === pointAgendaOuvert)) {
+      setPointAgendaOuvert(agendaPlacementPlanifie[0].id);
+    }
+  }, [agenda.length, pointAgendaOuvert]);
+
+  const proposals = conformite.proposals || [];
+  const decisions = stockage.decisions || {};
 
   const persist = (next) => {
     setStockage(next);
@@ -45770,365 +46300,1822 @@ function ClientPlacementCommittee({ goClient, devise }) {
   };
 
   const decisionDe = (proposal) =>
-    stockage.decisions?.[proposal.id] || {
-      statut: 'À décider',
-      commentaire: '',
-    };
+    decisions[proposal.id] || { statut: 'À décider', commentaire: '' };
+
+  const htmlEscape = (value) =>
+    String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+
+  const formatPvDate = (value) => {
+    if (!value) return '—';
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        day: '2-digit',
+        month: 'long',
+        year: 'numeric',
+      }).format(new Date(`${value}T12:00:00`));
+    } catch {
+      return value;
+    }
+  };
 
   const statuer = (proposal, statut) => {
     if (!quorumAtteint) {
-      setMessage(
-        "Le quorum n'est pas atteint : aucune décision du Comité de placement ne peut être enregistrée."
-      );
+      setMessage("Le quorum n'est pas atteint : aucune décision ne peut être enregistrée.");
+      setOnglet('seance');
+      return;
+    }
+
+    const commentaire = String(
+      commentaires[proposal.id] ?? decisionDe(proposal).commentaire ?? ''
+    ).trim();
+
+    if (statut === 'Adoptée' && !commentaire) {
+      setMessage('Précisez la motivation, les conditions ou l’échéance avant d’adopter cette décision.');
       return;
     }
 
     persist({
       ...stockage,
       decisions: {
-        ...(stockage.decisions || {}),
+        ...decisions,
         [proposal.id]: {
-          ...(stockage.decisions?.[proposal.id] || {}),
+          ...decisionDe(proposal),
           statut,
+          commentaire,
           statueLe: new Date().toISOString(),
           montant: proposal.montant,
           classe: proposal.classe,
           horizonLabel: proposal.horizonLabel,
+          action: proposal.action,
         },
       },
     });
     setMessage(`${proposal.id} : décision « ${statut} » enregistrée.`);
   };
 
-  const commenterDecision = (proposal, commentaire) => {
-    persist({
-      ...stockage,
-      decisions: {
-        ...(stockage.decisions || {}),
-        [proposal.id]: {
-          ...(stockage.decisions?.[proposal.id] || {
-            statut: 'À décider',
-          }),
-          commentaire,
-        },
-      },
-    });
+  const ajouterPointPlacement = () => {
+    const titre = String(nouveauPointAgenda.titre || '').trim();
+    if (!titre) {
+      setMessage("Renseignez l'intitulé du point à ajouter à l'ordre du jour.");
+      return;
+    }
+    const id = `placement-agenda-${Date.now()}`;
+    setAgenda((current) => [...current, {
+      id,
+      titre,
+      duree: Math.max(5, Math.min(240, Number(nouveauPointAgenda.duree) || 15)),
+      rapporteur: String(nouveauPointAgenda.rapporteur || seance.rapporteur || '').trim(),
+      statut: 'À traiter',
+      conclusion: '',
+      documentsAssocies: [],
+      discussions: [],
+      votes: {},
+    }]);
+    setPointAgendaOuvert(id);
+    setNouveauPointAgenda({ titre: '', duree: 15, rapporteur: '' });
+    setMessage(`Le point « ${titre} » a été ajouté à l'ordre du jour.`);
   };
 
-  const envoyerVersSimulation = (proposal) => {
-    goClient('client-investment-simulation', {
-      source: 'placement-committee',
-      committeeDecisionId: proposal.id,
-      classeActif:
-        proposal.classe === 'Ensemble de la poche'
-          ? undefined
-          : proposal.classe,
-      sens: proposal.sens,
-      montantIndicatif: Number(proposal.montant || 0),
-      devise: proposal.devise,
-      horizonPlacement: proposal.horizon,
-      justification: proposal.justification,
-    });
+  const ajouterDocumentAgenda = (id) => {
+    const draft = documentAgendaDrafts[id] || {};
+    const titre = String(draft.titre || '').trim();
+    const url = String(draft.url || '').trim();
+    if (!titre || !url) {
+      setMessage('Renseignez le titre et le lien du justificatif.');
+      return;
+    }
+    try {
+      const parsed = new URL(url);
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('URL non autorisée');
+    } catch {
+      setMessage('Le lien du document doit être une URL HTTP ou HTTPS valide.');
+      return;
+    }
+    setAgenda((current) => current.map((point) => point.id === id ? {
+      ...point,
+      documentsAssocies: [...(point.documentsAssocies || []), {
+        id: `placement-doc-${Date.now()}`,
+        titre,
+        url,
+        ajoutePar: seance.rapporteur || 'Rapporteur',
+        ajouteLe: new Date().toISOString(),
+      }],
+    } : point));
+    setDocumentAgendaDrafts((current) => ({ ...current, [id]: { titre: '', url: '' } }));
+    setMessage('Justificatif ajouté au point de l’ordre du jour.');
   };
+
+  const envoyerDiscussionAgenda = (id) => {
+    const texte = String(discussionAgendaDrafts[id] || '').trim();
+    if (!texte) return;
+    setAgenda((current) => current.map((point) => point.id === id ? {
+      ...point,
+      discussions: [...(point.discussions || []), {
+        id: `placement-note-${Date.now()}`,
+        auteur: seance.rapporteur || 'Rapporteur',
+        texte,
+        creeAt: new Date().toISOString(),
+      }],
+    } : point));
+    setDiscussionAgendaDrafts((current) => ({ ...current, [id]: '' }));
+  };
+
+  const voterPointPlacement = (id, participantId, vote) => {
+    if (!quorumAtteint) {
+      setMessage("Le quorum n'est pas atteint : le vote ne peut pas être enregistré.");
+      return;
+    }
+    setAgenda((current) => current.map((point) => point.id === id ? {
+      ...point,
+      votes: { ...(point.votes || {}), [participantId]: vote },
+    } : point));
+  };
+
+  const resultatVotePlacement = (point) => {
+    const votes = point.votes || {};
+    const presentsIds = participants.filter((item) => item.present).map((item) => item.id);
+    const pour = presentsIds.filter((id) => votes[id] === 'pour').length;
+    const contre = presentsIds.filter((id) => votes[id] === 'contre').length;
+    const abstention = presentsIds.filter((id) => votes[id] === 'abstention').length;
+    return { pour, contre, abstention, exprimes: pour + contre,
+      resultat: !quorumAtteint ? 'Quorum requis' : pour > contre ? 'Adopté' : contre > pour ? 'Rejeté' : pour + contre === 0 ? 'À voter' : 'Égalité' };
+  };
+
+  const envoyerMessageOrdreDuJour = () => {
+    const ouverture = agenda.find((item) => item.id === 'placement-agenda-1');
+    if (!ouverture?.demarreAt || ouverture.termineAt) return;
+
+    const contenu = String(messageChatOrdreDuJour || '').trim();
+    if (!contenu) return;
+
+    const auteur =
+      participants.find((participant) => participant.id === auteurChatOrdreDuJour) ||
+      participants.find((participant) => participant.present);
+
+    if (!auteur?.present) {
+      setMessage(
+        "Seuls les membres présents peuvent intervenir dans la discussion de l'ordre du jour."
+      );
+      return;
+    }
+
+    const nouveauMessage = {
+      id: `chat-odj-${Date.now()}`,
+      auteurId: auteur.id,
+      auteur: auteur.nom,
+      fonction: auteur.fonction,
+      texte: contenu,
+      creeAt: new Date().toISOString(),
+    };
+
+    setAgenda((current) =>
+      current.map((point) =>
+        point.id === 'placement-agenda-1'
+          ? {
+              ...point,
+              messages: [...(point.messages || []), nouveauMessage],
+            }
+          : point
+      )
+    );
+    setMessageChatOrdreDuJour('');
+  };
+
+  const proposerModificationOrdreDuJour = () => {
+    const ouverture = agenda.find((item) => item.id === 'placement-agenda-1');
+    if (!ouverture?.demarreAt || ouverture.termineAt) return;
+
+    const proposition = propositionModificationOrdreDuJour;
+    const auteur =
+      participants.find((participant) => participant.id === auteurChatOrdreDuJour) ||
+      participants.find((participant) => participant.present);
+
+    if (!auteur?.present) {
+      setMessage(
+        "Seuls les membres présents peuvent proposer une modification de l'ordre du jour."
+      );
+      return;
+    }
+
+    if (proposition.type !== 'suppression' && !String(proposition.titre || '').trim()) {
+      setMessage("Renseignez l'intitulé proposé.");
+      return;
+    }
+
+    if (
+      ['modification', 'suppression'].includes(proposition.type) &&
+      !proposition.pointId
+    ) {
+      setMessage("Sélectionnez le point concerné par la modification.");
+      return;
+    }
+
+    if (proposition.pointId === 'placement-agenda-1') {
+      setMessage(
+        "Le point de validation du quorum et d'adoption de l'ordre du jour ne peut pas être supprimé ou remplacé."
+      );
+      return;
+    }
+
+    const nouvelleProposition = {
+      id: `modif-odj-${Date.now()}`,
+      auteurId: auteur.id,
+      auteur: auteur.nom,
+      fonction: auteur.fonction,
+      type: proposition.type,
+      pointId: proposition.pointId || null,
+      titre: String(proposition.titre || '').trim(),
+      duree: Math.max(5, Number(proposition.duree || 15)),
+      justification: String(proposition.justification || '').trim(),
+      statut: 'Proposée',
+      creeAt: new Date().toISOString(),
+    };
+
+    setAgenda((current) =>
+      current.map((point) =>
+        point.id === 'placement-agenda-1'
+          ? {
+              ...point,
+              modificationsOrdreDuJour: [
+                ...(point.modificationsOrdreDuJour || []),
+                nouvelleProposition,
+              ],
+            }
+          : point
+      )
+    );
+
+    setPropositionModificationOrdreDuJour({
+      type: 'ajout',
+      pointId: '',
+      titre: '',
+      duree: 15,
+      justification: '',
+    });
+    setMessage("Proposition de modification ajoutée à la discussion.");
+  };
+
+  const statuerModificationOrdreDuJour = (idProposition, decision) => {
+    const ouverture = agenda.find((item) => item.id === 'placement-agenda-1');
+    if (!ouverture?.demarreAt || ouverture.termineAt) return;
+
+    const pointGouvernance = agenda.find((point) => point.id === 'placement-agenda-1');
+    const proposition = (pointGouvernance?.modificationsOrdreDuJour || []).find(
+      (item) => item.id === idProposition
+    );
+    if (!proposition || proposition.statut !== 'Proposée') return;
+    if (decision === 'Acceptée' && proposition.type !== 'ajout' &&
+        !agenda.some((item) => item.id === proposition.pointId && item.id !== 'placement-agenda-1')) {
+      setMessage('Le point concerné n’existe plus. Rejetez cette proposition.');
+      return;
+    }
+
+    if (decision === 'Acceptée') {
+      if (proposition.type === 'ajout') {
+        const id = `placement-agenda-${Date.now()}`;
+        setAgenda((current) => [
+          ...current.map((point) =>
+            point.id === 'placement-agenda-1'
+              ? {
+                  ...point,
+                  modificationsOrdreDuJour: (
+                    point.modificationsOrdreDuJour || []
+                  ).map((item) =>
+                    item.id === idProposition
+                      ? { ...item, statut: 'Acceptée', appliqueeAt: new Date().toISOString() }
+                      : item
+                  ),
+                }
+              : point
+          ),
+          {
+            id,
+            titre: proposition.titre,
+            duree: proposition.duree,
+            nature: 'analyse',
+            statut: 'À traiter',
+            rapporteur: seance.rapporteur || '',
+            documentsAssocies: [],
+            discussions: [],
+            votes: {},
+            compteRendu: '',
+            conclusion: '',
+            demarreAt: null,
+            termineAt: null,
+          },
+        ]);
+      } else if (proposition.type === 'modification') {
+        setAgenda((current) =>
+          current.map((point) => {
+            if (point.id === proposition.pointId) {
+              return {
+                ...point,
+                titre: proposition.titre || point.titre,
+                duree: proposition.duree || point.duree,
+              };
+            }
+            if (point.id === 'placement-agenda-1') {
+              return {
+                ...point,
+                modificationsOrdreDuJour: (
+                  point.modificationsOrdreDuJour || []
+                ).map((item) =>
+                  item.id === idProposition
+                    ? { ...item, statut: 'Acceptée', appliqueeAt: new Date().toISOString() }
+                    : item
+                ),
+              };
+            }
+            return point;
+          })
+        );
+      } else if (proposition.type === 'suppression') {
+        setAgenda((current) =>
+          current
+            .filter((point) => point.id !== proposition.pointId)
+            .map((point) =>
+              point.id === 'placement-agenda-1'
+                ? {
+                    ...point,
+                    modificationsOrdreDuJour: (
+                      point.modificationsOrdreDuJour || []
+                    ).map((item) =>
+                      item.id === idProposition
+                        ? { ...item, statut: 'Acceptée', appliqueeAt: new Date().toISOString() }
+                        : item
+                    ),
+                  }
+                : point
+            )
+        );
+      }
+    } else {
+      setAgenda((current) =>
+        current.map((point) =>
+          point.id === 'placement-agenda-1'
+            ? {
+                ...point,
+                modificationsOrdreDuJour: (
+                  point.modificationsOrdreDuJour || []
+                ).map((item) =>
+                  item.id === idProposition
+                    ? { ...item, statut: 'Rejetée', statueeAt: new Date().toISOString() }
+                    : item
+                ),
+              }
+            : point
+        )
+      );
+    }
+  };
+
+  const adopterOrdreDuJour = () => {
+    const point = agenda.find((item) => item.id === 'placement-agenda-1');
+    if (!point?.demarreAt || point.termineAt) {
+      setMessage("Démarrez d'abord le point de validation du quorum.");
+      return;
+    }
+    if (!quorumAtteint) {
+      setMessage("Le quorum doit être atteint pour adopter l'ordre du jour.");
+      return;
+    }
+
+    const propositionsEnAttente = (point.modificationsOrdreDuJour || []).filter(
+      (item) => item.statut === 'Proposée'
+    );
+    if (propositionsEnAttente.length > 0) {
+      setMessage(
+        `Statuez d'abord sur ${propositionsEnAttente.length} proposition(s) de modification en attente.`
+      );
+      return;
+    }
+
+    const messages = point.messages || [];
+    const modifications = point.modificationsOrdreDuJour || [];
+    const resumeDiscussion = [
+      `${presents} membre(s) présent(s) sur ${participants.length}.`,
+      messages.length
+        ? `${messages.length} message(s) échangé(s) pendant la discussion.`
+        : 'Aucune observation formulée dans le chat.',
+      modifications.length
+        ? `${modifications.filter((item) => item.statut === 'Acceptée').length} modification(s) acceptée(s) et ${modifications.filter((item) => item.statut === 'Rejetée').length} rejetée(s).`
+        : "Aucune modification de l'ordre du jour proposée.",
+    ].join(' ');
+
+    setAgenda((current) =>
+      current.map((item) =>
+        item.id === 'placement-agenda-1'
+          ? {
+              ...item,
+              ordreDuJourAdopte: true,
+              compteRendu: resumeDiscussion,
+              conclusion:
+                "Quorum constaté. L'ordre du jour, après prise en compte des modifications acceptées, est adopté par le comité.",
+              statut: 'Traité',
+              termineAt: new Date().toISOString(),
+            }
+          : item
+      )
+    );
+    setMessage("Quorum validé et ordre du jour adopté.");
+  };
+
+  const demarrerPoint = (id) => {
+    setPointAgendaOuvert(id);
+    setAgenda((current) => current.map((point) => point.id === id ? {
+      ...point, statut: 'En cours', demarreAt: point.demarreAt || new Date().toISOString(), termineAt: null,
+    } : point));
+  };
+  const rouvrirPoint = (id) => {
+    setPointAgendaOuvert(id);
+    setAgenda((current) => current.map((point) => point.id === id ? {
+      ...point, statut: 'En cours', ordreDuJourAdopte: false,
+      demarreAt: point.demarreAt || new Date().toISOString(), termineAt: null,
+    } : point));
+  };
+
+  const modifierConclusionAgenda = (id, conclusion) => {
+    setAgenda((current) =>
+      current.map((point) =>
+        point.id === id ? { ...point, conclusion } : point
+      )
+    );
+  };
+
+  const terminerPointAgenda = (id) => {
+    if (!agenda.find((item) => item.id === 'placement-agenda-1')?.ordreDuJourAdopte) {
+      setMessage("Adoptez d'abord l'ordre du jour au point 1.");
+      return;
+    }
+    const point = agenda.find((item) => item.id === id);
+    if (!point || !String(point.conclusion || '').trim()) {
+      setMessage('Ajoutez une conclusion avant de clôturer ce point de l’ordre du jour.');
+      return;
+    }
+    setAgenda((current) =>
+      current.map((item) =>
+        item.id === id ? { ...item, statut: 'Traité' } : item
+      )
+    );
+    setMessage('Point de l’ordre du jour clôturé.');
+  };
+
+  const agendaTermine = Boolean(agenda.find((point) => point.id === 'placement-agenda-1')?.ordreDuJourAdopte) && agenda.every((point) => point.statut === 'Traité');
+  const decisionsSoldees = proposals.every(
+    (proposal) => decisionDe(proposal).statut !== 'À décider'
+  );
+  const totalDecide = proposals.filter(
+    (proposal) => decisionDe(proposal).statut !== 'À décider'
+  ).length;
+  const totalAdopte = proposals.filter(
+    (proposal) => decisionDe(proposal).statut === 'Adoptée'
+  ).length;
 
   const genererPv = () => {
     if (!quorumAtteint) {
+      setMessage("Le PV ne peut pas être finalisé : le quorum n'est pas atteint.");
+      setOnglet('seance');
+      return;
+    }
+    if (!agendaTermine) {
       setMessage(
-        "Le PV ne peut pas être généré : le quorum n'est pas atteint."
+        `Le PV ne peut pas être finalisé : ${agenda.filter((item) => item.statut !== 'Traité').length} point(s) de l’ordre du jour restent à traiter.`
       );
       setOnglet('seance');
       return;
     }
+    if (!decisionsSoldees) {
+      setMessage(
+        `Le PV ne peut pas être finalisé : ${proposals.length - totalDecide} proposition(s) restent à statuer.`
+      );
+      setOnglet('decisions');
+      return;
+    }
 
-    const decisionsRows = conformite.proposals
-      .map((proposal) => {
-        const decision = decisionDe(proposal);
-        return `
-          <tr>
-            <td>${proposal.id}</td>
-            <td>${proposal.horizonLabel}</td>
-            <td>${proposal.classe}</td>
-            <td>${proposal.action}</td>
-            <td>${fmt(Math.round(proposal.montant))} ${proposal.devise}</td>
-            <td>${decision.statut}</td>
-            <td>${String(decision.commentaire || '').replace(/</g, '&lt;')}</td>
-          </tr>`;
-      })
-      .join('');
+    const dateArchive = new Date().toISOString();
+    const date = seance.date || dateArchive.slice(0, 10);
+    const participantsRows = participants.map((participant) => `
+      <tr>
+        <td>${htmlEscape(participant.nom)}</td>
+        <td>${htmlEscape(participant.fonction)}</td>
+        <td>${participant.present ? 'Présent' : 'Absent'}</td>
+      </tr>`).join('');
 
-    const alertRows = conformite.alerts
-      .map(
-        (alert) => `
-          <tr>
-            <td>${alert.scope}</td>
-            <td>${alert.horizonLabel}</td>
-            <td>${alert.classe}</td>
-            <td>${alert.currentPct.toFixed(1)}%</td>
-            <td>${alert.minPct.toFixed(1)}% / ${alert.maxPct.toFixed(1)}%</td>
-            <td>${fmt(Math.round(alert.correctionAmount))} ${devise}</td>
-          </tr>`
-      )
-      .join('');
+    const agendaRows = agenda.map((point, index) => {
+      const vote = resultatVotePlacement(point);
+      const documents = (point.documentsAssocies || []).map((doc) =>
+        `${htmlEscape(doc.titre)} (${htmlEscape(doc.url)})`
+      ).join('<br/>') || 'Aucun justificatif';
+      const discussions = [...(point.discussions || []), ...(point.messages || [])].map((item) =>
+        `${htmlEscape(item.auteur)} : ${htmlEscape(item.texte)}`
+      ).join('<br/>') || 'Aucune observation';
+      return `
+      <tr>
+        <td>${index + 1}. ${htmlEscape(point.titre)}</td>
+        <td>${Number(point.duree) || 0} min</td>
+        <td>${htmlEscape(point.rapporteur || '—')}</td>
+        <td>${htmlEscape(point.statut)}</td>
+        <td>${htmlEscape(point.conclusion)}${(point.modificationsOrdreDuJour || []).map((item) => `<br/>${htmlEscape(item.type)} : ${htmlEscape(item.titre || item.pointId || '')} — ${htmlEscape(item.statut)}`).join('')}</td>
+        <td>${documents}</td>
+        <td>${discussions}</td>
+        <td>${point.id === 'placement-agenda-1' ? (point.ordreDuJourAdopte ? 'Ordre du jour adopté' : 'Ordre du jour non adopté') : `${vote.pour} pour · ${vote.contre} contre · ${vote.abstention} abstention(s) · ${htmlEscape(vote.resultat)}`}</td>
+      </tr>`;
+    }).join('');
 
-    const date = new Date().toISOString().slice(0, 10);
+    const decisionRows = proposals.map((proposal) => {
+      const decision = decisionDe(proposal);
+      return `
+        <tr>
+          <td>${htmlEscape(proposal.id)}</td>
+          <td>${htmlEscape(proposal.horizonLabel)}</td>
+          <td>${htmlEscape(proposal.classe)}</td>
+          <td>${htmlEscape(proposal.action)}</td>
+          <td>${htmlEscape(fmt(Math.round(proposal.montant)))} ${htmlEscape(proposal.devise || devise)}</td>
+          <td>${htmlEscape(decision.statut)}</td>
+          <td>${htmlEscape(decision.commentaire)}</td>
+        </tr>`;
+    }).join('');
+
+    const alertRows = (conformite.alerts || []).map((alert) => `
+      <tr>
+        <td>${htmlEscape(alert.scope)}</td>
+        <td>${htmlEscape(alert.horizonLabel)}</td>
+        <td>${htmlEscape(alert.classe)}</td>
+        <td>${Number(alert.currentPct).toFixed(1)} %</td>
+        <td>${Number(alert.minPct).toFixed(1)} % – ${Number(alert.maxPct).toFixed(1)} %</td>
+        <td>${htmlEscape(fmt(Math.round(alert.correctionAmount)))} ${htmlEscape(devise)}</td>
+      </tr>`).join('');
+
     const contenu = `<!doctype html>
-<html>
+<html lang="fr">
 <head>
 <meta charset="utf-8"/>
-<title>PV Comité de placement</title>
+<title>Procès-verbal — Comité de placement</title>
 <style>
-body{font-family:Arial,sans-serif;color:#101827;font-size:11pt;line-height:1.4}
-h1{color:#0F1B33} h2{color:#0F1B33;margin-top:24px}
-table{width:100%;border-collapse:collapse;margin-top:10px}
-th,td{border:1px solid #D8DDE6;padding:7px;text-align:left}
-th{background:#F1F4F8}
-.note{background:#FBF7EE;padding:10px;border:1px solid #E7D9B7}
+body{font-family:Arial,sans-serif;color:#172033;font-size:10pt;line-height:1.45}
+h1,h2{color:#142442}h2{margin-top:24px}
+table{width:100%;border-collapse:collapse;margin:10px 0 18px}
+th,td{border:1px solid #d8dee8;padding:7px;text-align:left;vertical-align:top}
+th{background:#f1f4f8}
+.note{background:#f8f5ed;padding:12px;border:1px solid #e7dcc2}
 </style>
 </head>
 <body>
 <h1>Procès-verbal — Comité de placement</h1>
-<p><b>Date :</b> ${date}</p>
-<p><b>Quorum :</b> ${presents}/${participants.length} — ${
-      quorumAtteint ? 'atteint' : 'non atteint'
-    }</p>
-
-<h2>1. Situation de conformité</h2>
-<p>${conformite.alerts.length} écart(s) identifié(s), dont ${
-      conformite.criticalCount
-    } critique(s).</p>
-<table>
-<tr><th>Périmètre</th><th>Horizon</th><th>Classe</th><th>Situation</th><th>Bornes</th><th>Correction indicative</th></tr>
-${alertRows}
-</table>
-
-<h2>2. Réajustements et décisions</h2>
-<table>
-<tr><th>Référence</th><th>Horizon</th><th>Classe</th><th>Action</th><th>Montant</th><th>Décision</th><th>Commentaire</th></tr>
-${decisionsRows}
-</table>
-
-<h2>3. Observations de séance</h2>
-<p>${String(commentaireSeance || 'Aucune observation générale.').replace(
-      /</g,
-      '&lt;'
-    )}</p>
-
-<p class="note"><b>Important :</b> le Comité de placement statue sur les réajustements de politique. Le PV ne transmet aucun ordre automatiquement. Les décisions adoptées doivent être simulées puis suivre les contrôles et validations applicables.</p>
-</body>
-</html>`;
+<p><b>Institution :</b> ${htmlEscape(seance.institution)}</p>
+<p><b>Séance :</b> ${htmlEscape(seance.titre)} · <b>Date :</b> ${htmlEscape(formatPvDate(date))} · <b>Heure :</b> ${htmlEscape(seance.heure)}</p>
+<p><b>Président :</b> ${htmlEscape(seance.president)} · <b>Rapporteur :</b> ${htmlEscape(seance.rapporteur)}</p>
+<p><b>Objet :</b> ${htmlEscape(seance.objet)}</p>
+<p><b>Quorum :</b> ${presents}/${participants.length} membre(s) présent(s) — atteint</p>
+<h2>1. Participants</h2><table><tr><th>Nom</th><th>Fonction</th><th>Présence</th></tr>${participantsRows}</table>
+<h2>2. Ordre du jour, justificatifs, échanges et votes</h2><table><tr><th>Point</th><th>Durée</th><th>Rapporteur</th><th>Statut</th><th>Conclusion</th><th>Documents / justificatifs</th><th>Discussion</th><th>Vote</th></tr>${agendaRows}</table>
+<h2>3. Situation de conformité de la politique de placement</h2>
+<p>${(conformite.alerts || []).length} écart(s) détecté(s), dont ${conformite.criticalCount || 0} critique(s).</p>
+<table><tr><th>Périmètre</th><th>Horizon</th><th>Classe</th><th>Réel</th><th>Bornes</th><th>Correction indicative</th></tr>${alertRows}</table>
+<h2>4. Décisions de placement</h2>
+<table><tr><th>Référence</th><th>Horizon</th><th>Classe</th><th>Mesure</th><th>Montant indicatif</th><th>Décision</th><th>Motivation / conditions</th></tr>${decisionRows}</table>
+<h2>5. Observations générales</h2>
+<p>${htmlEscape(seance.commentaires || 'Aucune observation générale.')}</p>
+<div class="note"><b>Portée du comité :</b> ce procès-verbal formalise les arbitrages de trésorerie, les besoins de liquidité et les décisions d’allocation par horizon. Il ne constitue pas un ordre de marché et ne déclenche aucune opération. Toute opération reste soumise à simulation, contrôles de conformité, habilitations et validation opérationnelle applicables.</div>
+</body></html>`;
 
     exportDownloadBlob(
-      new Blob(['\ufeff', contenu], {
-        type: 'application/msword;charset=utf-8',
-      }),
+      new Blob(['\ufeff', contenu], { type: 'application/msword;charset=utf-8' }),
       `PV-comite-placement-${date}.doc`
     );
 
     const archive = {
       id: `placement-session-${Date.now()}`,
       date,
+      dateArchive,
+      seance: { ...seance },
+      participants: participants.map((item) => ({ ...item })),
       presents,
       quorumAtteint,
+      agenda: agenda.map((item) => ({ ...item })),
       alertes: conformite.alerts,
-      propositions: conformite.proposals,
-      decisions: { ...(stockage.decisions || {}) },
-      commentaire: commentaireSeance,
+      propositions: proposals,
+      decisions: { ...decisions },
+      commentaire: seance.commentaires,
+      devise,
     };
 
     persist({
       ...stockage,
-      seances: [
-        archive,
-        ...(stockage.seances || []),
-      ].slice(0, 30),
+      seances: [archive, ...(stockage.seances || [])].slice(0, 50),
     });
-
-    setMessage('PV du Comité de placement généré et séance archivée.');
+    setMessage('Procès-verbal généré et séance archivée.');
     setOnglet('historique');
   };
 
   const tabs = [
-    ['alertes', 'Alertes & dépassements'],
-    ['reajustements', 'Réajustements proposés'],
-    ['seance', 'Séance & décisions'],
+    ['seance', 'Séance & quorum'],
+    ['ordre-du-jour', 'Ordre du jour'],
+    ['analyse', 'Analyse des ressources'],
+    ['decisions', 'Propositions & décisions'],
     ['historique', 'Historique & PV'],
   ];
 
-  const totalDecide = conformite.proposals.filter(
-    (proposal) => decisionDe(proposal).statut !== 'À décider'
-  ).length;
-
   return (
     <div className="space-y-5">
-      <ClientBreadcrumb
-        items={['Espace Client', 'Gestion libre', 'Comité de placement']}
-      />
+      <ClientBreadcrumb items={['Espace Client', 'Gestion libre', 'Comité de placement']} />
 
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
-          <Eyebrow>Gestion libre · politique de placement</Eyebrow>
-          <h2
-            className="text-xl font-bold"
-            style={{ ...F_DISPLAY, color: C.ink }}
-          >
+          <Eyebrow>Gestion libre · gouvernance des placements institutionnels</Eyebrow>
+          <h2 className="text-xl font-bold" style={{ ...F_DISPLAY, color: C.ink }}>
             Comité de placement
           </h2>
           <div className="text-xs mt-1 max-w-4xl" style={{ color: C.sub }}>
-            Le comité examine les écarts entre le portefeuille réel et la
-            politique de placement, distingue les contraintes globales et les
-            poches Court / Moyen / Long terme, puis statue sur les
-            réajustements proposés.
+            Instance d’arbitrage de la trésorerie et des ressources financières de l’institution.
+            Elle examine les flux attendus, les engagements, les besoins de liquidité et les
+            allocations à court, moyen et long terme. Elle ne sélectionne pas les opportunités
+            d’investissement : cette mission relève du Comité d’investissement.
           </div>
         </div>
-
         <div className="flex gap-2 flex-wrap">
           <Badge tone={conformite.alerts.length ? 'coral' : 'teal'}>
-            {conformite.alerts.length
-              ? `${conformite.alerts.length} écart(s)`
-              : 'Politique conforme'}
+            {conformite.alerts.length ? `${conformite.alerts.length} écart(s)` : 'Politique conforme'}
           </Badge>
-          <Badge tone="navy">
-            {totalDecide}/{conformite.proposals.length} décision(s)
+          <Badge tone="navy">{totalDecide}/{proposals.length} décision(s) traitée(s)</Badge>
+          <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+            {quorumAtteint ? 'Quorum atteint' : 'Quorum requis'}
           </Badge>
         </div>
       </div>
 
       {message && (
-        <div
-          className="p-3 rounded-xl text-xs font-semibold"
-          style={{ background: '#EEF2F8', color: C.navy }}
-        >
+        <div className="p-3 rounded-xl text-xs font-semibold" style={{ background: '#EEF2F8', color: C.navy }}>
           {message}
         </div>
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
         <Card className="p-4">
-          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
-            Écarts détectés
-          </div>
-          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>
-            {conformite.alerts.length}
-          </div>
-          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-            global + horizons de ressources
-          </div>
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>Écarts de politique</div>
+          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>{conformite.alerts.length}</div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>Limites globales et horizons</div>
         </Card>
         <Card className="p-4" style={{ borderColor: '#F1C5BF' }}>
-          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
-            Dépassements
-          </div>
-          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.coral }}>
-            {conformite.exceedanceCount}
-          </div>
-          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-            plafonds ou poches dépassés
-          </div>
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>Dépassements</div>
+          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.coral }}>{conformite.exceedanceCount}</div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>Plafonds ou poches dépassés</div>
         </Card>
         <Card className="p-4" style={{ borderColor: '#E7D9B7' }}>
-          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
-            Sous-allocations
-          </div>
-          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.gold }}>
-            {conformite.shortfallCount}
-          </div>
-          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-            minimums ou poches à renforcer
-          </div>
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>Sous-allocations</div>
+          <div className="text-xl font-bold mt-1" style={{ ...F_MONO, color: C.gold }}>{conformite.shortfallCount}</div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>Minimums ou poches à renforcer</div>
         </Card>
         <Card className="p-4">
-          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
-            Corrections indicatives
-          </div>
-          <div className="text-sm font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>
-            {fmt(Math.round(conformite.totalCorrection))} {devise}
-          </div>
-          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-            base de travail du comité
-          </div>
+          <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>Montant de correction indicatif</div>
+          <div className="text-sm font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>{fmt(Math.round(conformite.totalCorrection))} {devise}</div>
+          <div className="text-[9px] mt-1" style={{ color: C.sub }}>Aucune exécution automatique</div>
         </Card>
       </div>
 
       <Card className="p-0 overflow-hidden">
-        <div
-          className="flex gap-1 p-2 border-b overflow-x-auto"
-          style={{ borderColor: C.line, background: '#FAFBFD' }}
-        >
+        <div className="flex gap-1 p-2 border-b overflow-x-auto" style={{ borderColor: C.line, background: '#FAFBFD' }}>
           {tabs.map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setOnglet(id)}
+            <button key={id} type="button" onClick={() => setOnglet(id)}
               className="px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap"
-              style={{
-                background: onglet === id ? C.navy : 'transparent',
-                color: onglet === id ? '#fff' : C.sub,
-              }}
-            >
+              style={{ background: onglet === id ? C.navy : 'transparent', color: onglet === id ? '#fff' : C.sub }}>
               {label}
             </button>
           ))}
         </div>
 
-        {onglet === 'alertes' && (
+        {onglet === 'seance' && (
           <div className="p-4 md:p-5 space-y-4">
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-              {conformite.horizonSummary.map((horizon) => {
-                const over = horizon.gapAmount > 0;
-                const aligned = Math.abs(horizon.gapPct) < 0.5;
-                return (
-                  <div
-                    key={horizon.id}
-                    className="p-4 rounded-2xl border"
-                    style={{
-                      borderColor: aligned
-                        ? '#BFE6D9'
-                        : over
-                        ? '#F1C5BF'
-                        : '#E7D9B7',
-                      background: aligned
-                        ? '#F2FBF7'
-                        : over
-                        ? '#FFF8F6'
-                        : '#FFFCF5',
-                    }}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <Card className="p-4 lg:col-span-2">
+                <Eyebrow>Préparation de la réunion</Eyebrow>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+                  {[
+                    ['titre', 'Intitulé de la séance'],
+                    ['institution', 'Institution'],
+                    ['president', 'Président'],
+                    ['rapporteur', 'Secrétaire / Rapporteur'],
+                    ['date', 'Date'],
+                    ['heure', 'Heure'],
+                  ].map(([key, label]) => (
+                    <label key={key} className="block">
+                      <span className="block text-[10px] font-semibold mb-1" style={{ color: C.sub }}>{label}</span>
+                      <input type={key === 'date' ? 'date' : key === 'heure' ? 'time' : 'text'}
+                        value={seance[key] || ''} onChange={(event) => setSeance((current) => ({ ...current, [key]: event.target.value }))}
+                        className="w-full px-3 py-2 rounded-xl border text-xs" style={{ borderColor: C.line }} />
+                    </label>
+                  ))}
+                </div>
+                <label className="block mt-3">
+                  <span className="block text-[10px] font-semibold mb-1" style={{ color: C.sub }}>Objet et périmètre de la séance</span>
+                  <textarea rows={3} value={seance.objet} onChange={(event) => setSeance((current) => ({ ...current, objet: event.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border text-xs" style={{ borderColor: C.line }} />
+                </label>
+              </Card>
+
+              <Card className="p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div><Eyebrow>Présences</Eyebrow><div className="text-sm font-bold" style={{ color: C.ink }}>Quorum du comité</div></div>
+                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>{presents}/{participants.length}</Badge>
+                </div>
+                <div className="text-[10px] mt-1" style={{ color: C.sub }}>Quorum requis : {quorumRequis} membre(s)</div>
+                <div className="space-y-2 mt-3">
+                  {participants.map((participant) => (
+                    <label key={participant.id} className="flex items-center gap-2 p-2 rounded-xl border"
+                      style={{ borderColor: participant.present ? '#BFE6D9' : C.line, background: participant.present ? '#F2FBF7' : '#fff' }}>
+                      <input type="checkbox" checked={participant.present}
+                        onChange={() => setParticipants((current) => current.map((item) => item.id === participant.id ? { ...item, present: !item.present } : item))} />
+                      <span className="min-w-0">
+                        <span className="block text-[10px] font-semibold" style={{ color: C.ink }}>{participant.nom}</span>
+                        <span className="block text-[9px]" style={{ color: C.sub }}>{participant.fonction}</span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </Card>
+            </div>
+
+          </div>
+        )}
+
+        {onglet === 'ordre-du-jour' && (
+          <div className="space-y-4 p-4 md:p-5" id="client-placement-committee-cockpit">
+            <ClientForecastReadOnly portefeuilles={portefeuilles} orders={orders} devise={devise} goClient={goClient}/>
+            <Card className="p-4 md:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <Eyebrow>Pilotage du comité · séance interactive</Eyebrow>
+                  <h3 className="text-lg font-bold" style={{ color: C.ink, ...F_DISPLAY }}>
+                    Tableau de bord de séance
+                  </h3>
+                  <p className="text-xs mt-1 max-w-3xl" style={{ color: C.sub }}>
+                    Sélectionnez un point à gauche pour ouvrir son dossier de travail :
+                    politique de placement concernée, conclusion, documents justificatifs,
+                    échanges et vote des membres présents. La présentation reprend le même
+                    cockpit que le Comité d&apos;investissement tout en conservant le périmètre ALM
+                    et ressources du Comité de placement.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                    {quorumAtteint ? 'Quorum atteint' : 'Quorum non atteint'}
+                  </Badge>
+                  <Badge tone={agendaTermine ? 'teal' : 'gold'}>
+                    {agendaTermine ? 'Ordre du jour traité' : 'Séance à piloter'}
+                  </Badge>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-4">
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-semibold" style={{ color: C.sub }}>
+                    Date du comité
+                  </span>
+                  <input
+                    type="date"
+                    value={seance.date || ''}
+                    onChange={(event) =>
+                      setSeance((current) => ({ ...current, date: event.target.value }))
+                    }
+                    className="w-full border rounded-xl px-3 py-2 text-xs"
+                    style={{ borderColor: C.line, background: C.card, color: C.ink }}
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-semibold" style={{ color: C.sub }}>
+                    Heure de début prévue
+                  </span>
+                  <input
+                    type="time"
+                    value={seance.heure || ''}
+                    onChange={(event) =>
+                      setSeance((current) => ({ ...current, heure: event.target.value }))
+                    }
+                    className="w-full border rounded-xl px-3 py-2 text-xs"
+                    style={{ borderColor: C.line, background: C.card, color: C.ink }}
+                  />
+                </label>
+
+                <div className="rounded-xl border px-3 py-2" style={{ borderColor: C.line, background: '#F6F8FC' }}>
+                  <span className="block text-[11px] font-semibold" style={{ color: C.sub }}>
+                    Horaire planifié
+                  </span>
+                  <div className="text-xs font-bold mt-1" style={{ color: C.navy, ...F_MONO }}>
+                    {seance.heure}–{comiteHeure(minutesPlacementPlanifiees)}
+                  </div>
+                  <div className="text-[10px]" style={{ color: C.sub }}>
+                    {dureePlacementPrevue} minutes
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setOnglet('seance')}
+                  className="rounded-xl border px-3 py-2 text-xs font-semibold flex justify-between items-center gap-2"
+                  style={{ borderColor: C.line, background: '#F6F8FC', color: C.navy }}
+                >
+                  <span>Faire l&apos;appel</span>
+                  <span>{presents} / {participants.length} →</span>
+                </button>
+              </div>
+            </Card>
+
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              <aside className="xl:col-span-4 space-y-4 min-w-0">
+                <Card className="p-4 md:p-5">
+                  <div className="flex justify-between gap-3 items-start flex-wrap">
+                    <div>
+                      <Eyebrow>Programme de la réunion</Eyebrow>
+                      <h3 className="text-base font-bold" style={{ color: C.ink, ...F_DISPLAY }}>
+                        Ordre du jour
+                      </h3>
+                      <p className="text-[11px] mt-1" style={{ color: C.sub }}>
+                        {agendaPlacementPlanifie.length} points · {dureePlacementPrevue} min · fin estimée {comiteHeure(minutesPlacementPlanifiees)}
+                      </p>
+                    </div>
+                    <Badge tone="navy">
+                      {pointsPlacementTermines}/{agendaPlacementPlanifie.length} traités
+                    </Badge>
+                  </div>
+
+                  <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full" style={{ background: '#E8EBF2' }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        background: C.teal,
+                        width: `${agendaPlacementPlanifie.length ? (pointsPlacementTermines / agendaPlacementPlanifie.length) * 100 : 0}%`,
+                      }}
+                    />
+                  </div>
+
+                  <div className="mt-4 space-y-2">
+                    {agendaPlacementPlanifie.map((point) => {
+                      const selectionne = pointPlacementSelectionne?.id === point.id;
+                      const vote = resultatVotePlacement(point);
+                      return (
+                        <button
+                          key={point.id}
+                          type="button"
+                          onClick={() => setPointAgendaOuvert(point.id)}
+                          className="w-full text-left rounded-xl border p-3 transition-colors"
+                          style={{
+                            borderColor: selectionne ? C.navy : C.line,
+                            background: selectionne ? '#F3F6FB' : '#fff',
+                          }}
+                        >
+                          <div className="flex items-start gap-3">
+                            <div
+                              className="w-8 h-8 rounded-lg flex items-center justify-center text-xs font-bold text-white shrink-0"
+                              style={{ background: point.statut === 'Traité' ? C.teal : C.navy }}
+                            >
+                              {point.index + 1}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                {point.titre}
+                              </div>
+                              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                                {point.debut}–{point.fin} · {point.duree} min
+                              </div>
+                              <div className="flex gap-1.5 mt-2 flex-wrap">
+                                <Badge tone={point.statut === 'Traité' ? 'teal' : 'slate'}>
+                                  {point.statut}
+                                </Badge>
+                                {point.id === 'placement-agenda-1' ? (
+                                  <Badge tone={point.ordreDuJourAdopte ? 'teal' : 'gold'}>{point.ordreDuJourAdopte ? 'Ordre du jour adopté' : 'Ordre du jour à adopter'}</Badge>
+                                ) : (
+                                <Badge tone={vote.resultat === 'Adopté' ? 'teal' : vote.resultat === 'Rejeté' ? 'coral' : 'slate'}>
+                                  {vote.resultat}
+                                </Badge>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mt-4 pt-4 border-t space-y-2" style={{ borderColor: C.line }}>
+                    <div className="text-[11px] font-bold" style={{ color: C.ink }}>
+                      Ajouter un point
+                    </div>
+                    <input
+                      value={nouveauPointAgenda.titre}
+                      onChange={(event) => setNouveauPointAgenda((current) => ({ ...current, titre: event.target.value }))}
+                      placeholder="Intitulé du nouveau point"
+                      className="w-full px-3 py-2 rounded-xl border text-xs"
+                      style={{ borderColor: C.line }}
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        min="5"
+                        step="5"
+                        value={nouveauPointAgenda.duree}
+                        onChange={(event) => setNouveauPointAgenda((current) => ({ ...current, duree: event.target.value }))}
+                        className="px-3 py-2 rounded-xl border text-xs"
+                        style={{ borderColor: C.line }}
+                        title="Durée en minutes"
+                      />
+                      <input
+                        value={nouveauPointAgenda.rapporteur}
+                        onChange={(event) => setNouveauPointAgenda((current) => ({ ...current, rapporteur: event.target.value }))}
+                        placeholder="Rapporteur"
+                        className="px-3 py-2 rounded-xl border text-xs"
+                        style={{ borderColor: C.line }}
+                      />
+                    </div>
+                    <Btn onClick={ajouterPointPlacement}>Ajouter à l&apos;ordre du jour</Btn>
+                  </div>
+                </Card>
+
+                <Card className="p-4 md:p-5">
+                  <Eyebrow>Présences</Eyebrow>
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-bold" style={{ color: C.ink }}>
+                      Quorum du comité
+                    </h4>
+                    <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                      {quorumAtteint ? 'Atteint' : 'Non atteint'}
+                    </Badge>
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {participants.map((participant) => (
+                      <div key={participant.id} className="flex justify-between gap-2 text-[11px]">
+                        <span>{participant.nom}</span>
+                        <span style={{ color: participant.present ? C.teal : C.sub }}>
+                          {participant.present ? 'Présent' : 'Absent'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="text-xs font-bold mt-3"
+                    style={{ color: C.indigo }}
+                    onClick={() => setOnglet('seance')}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-bold" style={{ color: C.ink }}>
-                          {horizon.label}
+                    Feuille de présence complète →
+                  </button>
+                </Card>
+
+                <Card className="p-4 md:p-5">
+                  <Eyebrow>Politique de placement</Eyebrow>
+                  <h4 className="text-sm font-bold" style={{ color: C.ink }}>
+                    Situation à examiner
+                  </h4>
+                  <p className="text-xs mt-2" style={{ color: C.sub }}>
+                    {conformite.alerts.length} écart(s) détecté(s) · {conformite.criticalCount || 0} critique(s)
+                  </p>
+                  <div className="mt-3 space-y-2">
+                    {(conformite.horizonSummary || []).slice(0, 3).map((horizon) => (
+                      <div key={horizon.id}>
+                        <div className="flex justify-between gap-2 text-[11px]">
+                          <span>{horizon.label}</span>
+                          <b>{Number(horizon.actualPct || 0).toFixed(1)} %</b>
                         </div>
-                        <div className="text-[9px]" style={{ color: C.gold }}>
-                          {horizon.plage}
+                        <div className="w-full h-1.5 rounded-full overflow-hidden mt-1" style={{ background: '#E8EBF2' }}>
+                          <div
+                            className="h-full"
+                            style={{
+                              background: !clientHorizonGapExceedsTolerance(Number(horizon.gapPct || 0)) ? C.teal : Number(horizon.gapPct || 0) > 0 ? C.coral : C.gold,
+                              width: `${Math.min(100, Math.max(0, Number(horizon.actualPct || 0)))}%`,
+                            }}
+                          />
                         </div>
                       </div>
-                      <Badge tone={aligned ? 'teal' : over ? 'coral' : 'gold'}>
-                        {aligned
-                          ? 'Alignée'
-                          : over
-                          ? 'Au-dessus'
-                          : 'En-dessous'}
-                      </Badge>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOnglet('analyse')}
+                    className="mt-4 text-xs font-bold"
+                    style={{ color: C.indigo }}
+                  >
+                    Analyse détaillée des ressources →
+                  </button>
+                </Card>
+              </aside>
+
+              <section className="xl:col-span-8 min-w-0 space-y-4" aria-label="Dossier du point sélectionné">
+                {pointPlacementSelectionne ? (() => {
+                  const point = pointPlacementSelectionne;
+                  const vote = resultatVotePlacement(point);
+                  const docs = point.documentsAssocies || [];
+                  const discussions = point.discussions || [];
+                    if (point.id === 'placement-agenda-1') {
+                      const membresPresents = participants.filter(
+                        (participant) => participant.present
+                      );
+                      const modifications = point.modificationsOrdreDuJour || [];
+                      const propositionsEnAttente = modifications.filter(
+                        (item) => item.statut === 'Proposée'
+                      ).length;
+
+                      return (
+                        <Card
+                          key={point.id}
+                          className="p-0 min-w-0 overflow-hidden"
+                          style={{
+                            borderColor: '#E7C983',
+                            boxShadow: '0 8px 24px rgba(201, 150, 47, 0.08)',
+                          }}
+                        >
+                          <div
+                            className="p-4 md:p-5"
+                            style={{
+                              background:
+                                'linear-gradient(135deg, #FFF9ED 0%, #FFFFFF 72%)',
+                              borderBottom: `1px solid ${C.line}`,
+                            }}
+                          >
+                            <div className="flex items-start justify-between gap-4 flex-wrap">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div
+                                  className="w-10 h-10 rounded-xl flex items-center justify-center text-sm font-bold text-white shrink-0"
+                                  style={{ background: C.gold }}
+                                >
+                                  1
+                                </div>
+                                <div>
+                                  <Eyebrow>Ouverture du comité · gouvernance</Eyebrow>
+                                  <h3
+                                    className="text-base font-bold mt-0.5"
+                                    style={{ color: C.ink, ...F_DISPLAY }}
+                                  >
+                                    Validation du quorum & adoption de l&apos;ordre du jour
+                                  </h3>
+                                  <p className="text-[11px] mt-1 max-w-3xl" style={{ color: C.sub }}>
+                                    Ce point constitue formellement la séance. Les membres
+                                    présents peuvent échanger, proposer une modification du
+                                    programme puis adopter l&apos;ordre du jour avant le
+                                    démarrage des sujets de placement.
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                                  {quorumAtteint
+                                    ? `Quorum atteint · ${presents}/${participants.length}`
+                                    : `Quorum insuffisant · ${presents}/${participants.length}`}
+                                </Badge>
+                                <Badge tone={point.ordreDuJourAdopte ? 'teal' : 'gold'}>
+                                  {point.ordreDuJourAdopte
+                                    ? 'Ordre du jour adopté'
+                                    : 'Ordre du jour à adopter'}
+                                </Badge>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 flex-wrap mt-4">
+                              {!point.demarreAt && (
+                                <Btn onClick={() => demarrerPoint(point.id)}>
+                                  Ouvrir la séance
+                                </Btn>
+                              )}
+                              {point.demarreAt && !point.termineAt && (
+                                <Btn
+                                  onClick={adopterOrdreDuJour}
+                                  disabled={!quorumAtteint}
+                                >
+                                  Valider le quorum & adopter l&apos;ordre du jour
+                                </Btn>
+                              )}
+                              {point.termineAt && (
+                                <Btn tone="ghost" onClick={() => rouvrirPoint(point.id)}>
+                                  Rouvrir la discussion
+                                </Btn>
+                              )}
+                              <span className="text-[10px]" style={{ color: C.sub }}>
+                                {point.debut}–{point.fin} · {point.duree} min prévues
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="p-4 md:p-5 space-y-4">
+                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                              <div
+                                className="rounded-2xl border p-4"
+                                style={{ borderColor: C.line, background: '#FAFBFD' }}
+                              >
+                                <div className="flex items-center justify-between gap-3">
+                                  <div>
+                                    <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                      Membres de la séance
+                                    </div>
+                                    <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                                      Les membres présents peuvent participer au chat et aux
+                                      propositions de modification.
+                                    </div>
+                                  </div>
+                                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
+                                    {membresPresents.length} présent(s)
+                                  </Badge>
+                                </div>
+
+                                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  {participants.map((participant) => (
+                                    <div
+                                      key={participant.id}
+                                      className="p-3 rounded-xl border"
+                                      style={{
+                                        borderColor: participant.present
+                                          ? '#BFE6D9'
+                                          : C.line,
+                                        background: participant.present
+                                          ? '#F2FBF7'
+                                          : '#fff',
+                                      }}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="min-w-0">
+                                          <div className="text-xs font-semibold" style={{ color: C.ink }}>
+                                            {participant.nom}
+                                          </div>
+                                          <div className="text-[9px]" style={{ color: C.sub }}>
+                                            {participant.fonction}
+                                          </div>
+                                        </div>
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                                          style={{
+                                            background: participant.present
+                                              ? C.teal
+                                              : '#C7CBD4',
+                                          }}
+                                        />
+                                      </div>
+                                      <div
+                                        className="text-[9px] mt-1 font-semibold"
+                                        style={{
+                                          color: participant.present ? C.teal : C.sub,
+                                        }}
+                                      >
+                                        {participant.present ? 'Présent' : 'Absent'}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div
+                                className="rounded-2xl border overflow-hidden flex flex-col"
+                                style={{ borderColor: C.line, minHeight: 310 }}
+                              >
+                                <div
+                                  className="p-3 flex items-center justify-between gap-3"
+                                  style={{ background: '#F6F8FC', borderBottom: `1px solid ${C.line}` }}
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <MessageSquare size={15} style={{ color: C.indigo }} />
+                                    <div>
+                                      <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                        Discussion du comité
+                                      </div>
+                                      <div className="text-[9px]" style={{ color: C.sub }}>
+                                        Échanges relatifs à l&apos;ordre du jour
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <Badge tone="slate">
+                                    {(point.messages || []).length} message(s)
+                                  </Badge>
+                                </div>
+
+                                <div
+                                  className="p-3 space-y-2 flex-1 overflow-auto"
+                                  style={{ maxHeight: 220, background: '#fff' }}
+                                >
+                                  {(point.messages || []).length === 0 ? (
+                                    <div className="text-[10px] p-4 text-center" style={{ color: C.sub }}>
+                                      Aucun échange pour le moment. Un membre présent peut
+                                      proposer une observation ou une modification.
+                                    </div>
+                                  ) : (
+                                    (point.messages || []).map((chat) => (
+                                      <div
+                                        key={chat.id}
+                                        className="p-2.5 rounded-xl"
+                                        style={{ background: '#F6F8FC' }}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <div className="text-[10px] font-bold" style={{ color: C.navy }}>
+                                            {chat.auteur}
+                                          </div>
+                                          <div className="text-[8px]" style={{ color: C.sub, ...F_MONO }}>
+                                            {new Date(chat.creeAt).toLocaleTimeString('fr-FR', {
+                                              hour: '2-digit',
+                                              minute: '2-digit',
+                                            })}
+                                          </div>
+                                        </div>
+                                        <div className="text-[8px]" style={{ color: C.sub }}>
+                                          {chat.fonction}
+                                        </div>
+                                        <div className="text-[10px] mt-1.5" style={{ color: C.ink }}>
+                                          {chat.texte}
+                                        </div>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+
+                                <div
+                                  className="p-3"
+                                  style={{ borderTop: `1px solid ${C.line}`, background: '#FAFBFD' }}
+                                >
+                                  <select
+                                    value={auteurChatOrdreDuJour}
+                                    onChange={(event) =>
+                                      setAuteurChatOrdreDuJour(event.target.value)
+                                    }
+                                    className="w-full px-3 py-2 rounded-xl border text-xs mb-2"
+                                    style={{ borderColor: C.line, background: '#fff' }}
+                                  >
+                                    {membresPresents.map((participant) => (
+                                      <option key={participant.id} value={participant.id}>
+                                        {participant.nom} · {participant.fonction}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <div className="flex gap-2">
+                                    <input
+                                      value={messageChatOrdreDuJour}
+                                      disabled={!point.demarreAt || point.termineAt}
+                                      onChange={(event) =>
+                                        setMessageChatOrdreDuJour(event.target.value)
+                                      }
+                                      onKeyDown={(event) => {
+                                        if (event.key === 'Enter') {
+                                          event.preventDefault();
+                                          envoyerMessageOrdreDuJour();
+                                        }
+                                      }}
+                                      placeholder={
+                                        point.demarreAt
+                                          ? 'Écrire une observation ou une proposition...'
+                                          : 'Ouvrez la séance pour démarrer la discussion'
+                                      }
+                                      className="flex-1 px-3 py-2 rounded-xl border text-xs"
+                                      style={{ borderColor: C.line }}
+                                    />
+                                    <Btn
+                                      tone="ghost"
+                                      disabled={!point.demarreAt || point.termineAt}
+                                      onClick={envoyerMessageOrdreDuJour}
+                                    >
+                                      Envoyer
+                                    </Btn>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div
+                              className="rounded-2xl border p-4"
+                              style={{ borderColor: '#E7C983', background: '#FFFCF5' }}
+                            >
+                              <div className="flex items-start justify-between gap-3 flex-wrap">
+                                <div>
+                                  <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                    Proposer une modification de l&apos;ordre du jour
+                                  </div>
+                                  <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                                    Les participants peuvent demander l&apos;ajout, la
+                                    modification ou le retrait d&apos;un point avant
+                                    adoption définitive du programme.
+                                  </div>
+                                </div>
+                                <Badge tone={propositionsEnAttente ? 'gold' : 'slate'}>
+                                  {propositionsEnAttente} proposition(s) en attente
+                                </Badge>
+                              </div>
+
+                              <div className="grid grid-cols-1 md:grid-cols-4 gap-2 mt-3">
+                                <select
+                                  value={propositionModificationOrdreDuJour.type}
+                                  disabled={!point.demarreAt || point.termineAt}
+                                  onChange={(event) =>
+                                    setPropositionModificationOrdreDuJour((current) => ({
+                                      ...current,
+                                      type: event.target.value,
+                                      pointId: '',
+                                      titre: '',
+                                    }))
+                                  }
+                                  className="px-3 py-2 rounded-xl border text-xs"
+                                  style={{ borderColor: C.line, background: '#fff' }}
+                                >
+                                  <option value="ajout">Ajouter un point</option>
+                                  <option value="modification">Modifier un point</option>
+                                  <option value="suppression">Retirer un point</option>
+                                </select>
+
+                                {propositionModificationOrdreDuJour.type !== 'ajout' && (
+                                  <select
+                                    value={propositionModificationOrdreDuJour.pointId}
+                                    disabled={!point.demarreAt || point.termineAt}
+                                    onChange={(event) => {
+                                      const cible = agenda.find(
+                                        (item) => item.id === event.target.value
+                                      );
+                                      setPropositionModificationOrdreDuJour((current) => ({
+                                        ...current,
+                                        pointId: event.target.value,
+                                        titre:
+                                          current.type === 'modification'
+                                            ? cible?.titre || ''
+                                            : '',
+                                        duree: cible?.duree || current.duree,
+                                      }));
+                                    }}
+                                    className="px-3 py-2 rounded-xl border text-xs"
+                                    style={{ borderColor: C.line, background: '#fff' }}
+                                  >
+                                    <option value="">Point concerné...</option>
+                                    {agenda
+                                      .filter((item) => item.id !== 'placement-agenda-1')
+                                      .map((item) => (
+                                        <option key={item.id} value={item.id}>
+                                          {item.titre}
+                                        </option>
+                                      ))}
+                                  </select>
+                                )}
+
+                                {propositionModificationOrdreDuJour.type !== 'suppression' && (
+                                  <input
+                                    value={propositionModificationOrdreDuJour.titre}
+                                    disabled={!point.demarreAt || point.termineAt}
+                                    onChange={(event) =>
+                                      setPropositionModificationOrdreDuJour((current) => ({
+                                        ...current,
+                                        titre: event.target.value,
+                                      }))
+                                    }
+                                    placeholder="Nouvel intitulé / nouveau point"
+                                    className="md:col-span-2 px-3 py-2 rounded-xl border text-xs"
+                                    style={{ borderColor: C.line }}
+                                  />
+                                )}
+
+                                <input
+                                  type="number"
+                                  min="5"
+                                  step="5"
+                                  value={propositionModificationOrdreDuJour.duree}
+                                  disabled={
+                                    !point.demarreAt ||
+                                    point.termineAt ||
+                                    propositionModificationOrdreDuJour.type === 'suppression'
+                                  }
+                                  onChange={(event) =>
+                                    setPropositionModificationOrdreDuJour((current) => ({
+                                      ...current,
+                                      duree: event.target.value,
+                                    }))
+                                  }
+                                  className="px-3 py-2 rounded-xl border text-xs"
+                                  style={{ borderColor: C.line }}
+                                  title="Durée proposée en minutes"
+                                />
+                              </div>
+
+                              <div className="flex gap-2 mt-2">
+                                <input
+                                  value={propositionModificationOrdreDuJour.justification}
+                                  disabled={!point.demarreAt || point.termineAt}
+                                  onChange={(event) =>
+                                    setPropositionModificationOrdreDuJour((current) => ({
+                                      ...current,
+                                      justification: event.target.value,
+                                    }))
+                                  }
+                                  placeholder="Motif / justification de la modification..."
+                                  className="flex-1 px-3 py-2 rounded-xl border text-xs"
+                                  style={{ borderColor: C.line }}
+                                />
+                                <Btn
+                                  disabled={!point.demarreAt || point.termineAt}
+                                  onClick={proposerModificationOrdreDuJour}
+                                >
+                                  Soumettre
+                                </Btn>
+                              </div>
+
+                              {modifications.length > 0 && (
+                                <div className="mt-4 space-y-2">
+                                  {modifications.map((modification) => {
+                                    const cible = agenda.find(
+                                      (item) => item.id === modification.pointId
+                                    );
+                                    return (
+                                      <div
+                                        key={modification.id}
+                                        className="p-3 rounded-xl border flex items-start justify-between gap-3 flex-wrap"
+                                        style={{
+                                          borderColor:
+                                            modification.statut === 'Acceptée'
+                                              ? '#BFE6D9'
+                                              : modification.statut === 'Rejetée'
+                                              ? '#F1C5BF'
+                                              : '#E7C983',
+                                          background:
+                                            modification.statut === 'Acceptée'
+                                              ? '#F2FBF7'
+                                              : modification.statut === 'Rejetée'
+                                              ? '#FFF7F5'
+                                              : '#fff',
+                                        }}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <Badge
+                                              tone={
+                                                modification.statut === 'Acceptée'
+                                                  ? 'teal'
+                                                  : modification.statut === 'Rejetée'
+                                                  ? 'coral'
+                                                  : 'gold'
+                                              }
+                                            >
+                                              {modification.statut}
+                                            </Badge>
+                                            <span className="text-[10px] font-bold" style={{ color: C.ink }}>
+                                              {modification.type === 'ajout'
+                                                ? 'Ajout'
+                                                : modification.type === 'modification'
+                                                ? 'Modification'
+                                                : 'Retrait'}
+                                            </span>
+                                          </div>
+                                          <div className="text-[10px] mt-1" style={{ color: C.ink }}>
+                                            {modification.type === 'suppression'
+                                              ? `Retirer : ${cible?.titre || 'point sélectionné'}`
+                                              : modification.type === 'modification'
+                                              ? `${cible?.titre || 'Point'} → ${modification.titre}`
+                                              : modification.titre}
+                                          </div>
+                                          <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                                            Proposé par {modification.auteur}
+                                            {modification.justification
+                                              ? ` · ${modification.justification}`
+                                              : ''}
+                                          </div>
+                                        </div>
+
+                                        {modification.statut === 'Proposée' && (
+                                          <div className="flex items-center gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                statuerModificationOrdreDuJour(
+                                                  modification.id,
+                                                  'Acceptée'
+                                                )
+                                              }
+                                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                                              style={{
+                                                background: '#E4F5EF',
+                                                color: C.teal,
+                                              }}
+                                            >
+                                              Accepter
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                statuerModificationOrdreDuJour(
+                                                  modification.id,
+                                                  'Rejetée'
+                                                )
+                                              }
+                                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
+                                              style={{
+                                                background: '#FFF0ED',
+                                                color: C.coral,
+                                              }}
+                                            >
+                                              Rejeter
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                              <div className="rounded-2xl border p-4" style={{ borderColor: C.line }}>
+                                <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                  Ordre du jour après modifications
+                                </div>
+                                <div className="mt-2 space-y-1.5">
+                                  {agenda.map((item, index) => (
+                                    <div
+                                      key={item.id}
+                                      className="flex items-center gap-2 text-[10px]"
+                                    >
+                                      <span
+                                        className="w-5 h-5 rounded-md flex items-center justify-center font-bold text-white shrink-0"
+                                        style={{
+                                          background:
+                                            item.id === 'placement-agenda-1' ? C.gold : C.navy,
+                                        }}
+                                      >
+                                        {index + 1}
+                                      </span>
+                                      <span style={{ color: C.ink }}>{item.titre}</span>
+                                      <span style={{ color: C.sub }}>· {item.duree} min</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div
+                                className="rounded-2xl border p-4"
+                                style={{
+                                  borderColor: point.ordreDuJourAdopte
+                                    ? '#BFE6D9'
+                                    : '#E7C983',
+                                  background: point.ordreDuJourAdopte
+                                    ? '#F2FBF7'
+                                    : '#FFFCF5',
+                                }}
+                              >
+                                <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                  Décision d&apos;ouverture
+                                </div>
+                                <div className="text-[10px] mt-2" style={{ color: C.sub }}>
+                                  {point.ordreDuJourAdopte
+                                    ? point.conclusion
+                                    : "Après discussion, toutes les modifications proposées doivent être statuées avant l'adoption de l'ordre du jour."}
+                                </div>
+                                {!point.ordreDuJourAdopte && (
+                                  <Btn
+                                    className="mt-3"
+                                    disabled={
+                                      !point.demarreAt ||
+                                      !quorumAtteint ||
+                                      propositionsEnAttente > 0
+                                    }
+                                    onClick={adopterOrdreDuJour}
+                                  >
+                                    Adopter l&apos;ordre du jour
+                                  </Btn>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </Card>
+                      );
+                    }
+
+                  return (
+                    <Card className="p-0 overflow-hidden">
+                      <div className="p-4 md:p-5 border-b" style={{ borderColor: C.line, background: '#FAFBFD' }}>
+                        <div className="flex items-start justify-between gap-4 flex-wrap">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <Badge tone="navy">Point {point.index + 1}</Badge>
+                              <Badge tone={point.statut === 'Traité' ? 'teal' : 'gold'}>{point.statut}</Badge>
+                              <Badge tone={vote.resultat === 'Adopté' ? 'teal' : vote.resultat === 'Rejeté' ? 'coral' : 'slate'}>{vote.resultat}</Badge>
+                            </div>
+                            <h3 className="text-lg font-bold mt-2" style={{ color: C.ink, ...F_DISPLAY }}>
+                              {point.titre}
+                            </h3>
+                            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                              {point.debut}–{point.fin} · {point.duree} min · Rapporteur : {point.rapporteur || 'À désigner'}
+                            </div>
+                          </div>
+                          <div className="flex gap-2 flex-wrap">
+                            {point.statut !== 'Traité' ? (
+                              <Btn onClick={() => terminerPointAgenda(point.id)}>Clôturer ce point</Btn>
+                            ) : (
+                              <Btn
+                                tone="ghost"
+                                onClick={() => setAgenda((current) => current.map((item) => item.id === point.id ? { ...item, statut: 'À traiter' } : item))}
+                              >
+                                Rouvrir le point
+                              </Btn>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="p-4 md:p-5 space-y-4">
+                        <div className="rounded-2xl border p-4" style={{ borderColor: C.line }}>
+                          <div className="flex items-center justify-between gap-3 flex-wrap">
+                            <div>
+                              <div className="text-xs font-bold" style={{ color: C.ink }}>
+                                Compte rendu, analyse et conclusion
+                              </div>
+                              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                                Formalisez l&apos;analyse ALM, l&apos;arbitrage retenu, les conditions, le responsable et l&apos;échéance.
+                              </div>
+                            </div>
+                            <Badge tone={String(point.conclusion || '').trim() ? 'teal' : 'gold'}>
+                              {String(point.conclusion || '').trim() ? 'Conclusion renseignée' : 'Conclusion requise'}
+                            </Badge>
+                          </div>
+                          <textarea
+                            rows={5}
+                            value={point.conclusion || ''}
+                            onChange={(event) => modifierConclusionAgenda(point.id, event.target.value)}
+                            placeholder="Analyse de la situation, décision, conditions, responsable et échéance..."
+                            className="w-full mt-3 px-3 py-2 rounded-xl border text-xs"
+                            style={{ borderColor: C.line }}
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                          <div className="rounded-2xl border overflow-hidden" style={{ borderColor: C.line }}>
+                            <div className="p-3 flex items-center justify-between gap-3" style={{ background: '#F6F8FC', borderBottom: `1px solid ${C.line}` }}>
+                              <div>
+                                <div className="text-xs font-bold" style={{ color: C.ink }}>Documents & justificatifs</div>
+                                <div className="text-[9px]" style={{ color: C.sub }}>Politique, note ALM, étude, lien ou pièce justificative</div>
+                              </div>
+                              <Badge tone="slate">{docs.length} document(s)</Badge>
+                            </div>
+                            <div className="p-3 space-y-2">
+                              <input
+                                value={(documentAgendaDrafts[point.id] || {}).titre || ''}
+                                onChange={(event) => setDocumentAgendaDrafts((current) => ({ ...current, [point.id]: { ...(current[point.id] || {}), titre: event.target.value } }))}
+                                placeholder="Titre du document / justificatif"
+                                className="w-full px-3 py-2 rounded-xl border text-[10px]"
+                                style={{ borderColor: C.line }}
+                              />
+                              <input
+                                value={(documentAgendaDrafts[point.id] || {}).url || ''}
+                                onChange={(event) => setDocumentAgendaDrafts((current) => ({ ...current, [point.id]: { ...(current[point.id] || {}), url: event.target.value } }))}
+                                placeholder="Lien HTTP(S) vers le document"
+                                className="w-full px-3 py-2 rounded-xl border text-[10px]"
+                                style={{ borderColor: C.line }}
+                              />
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => ajouterDocumentAgenda(point.id)}
+                                  className="px-3 py-2 rounded-lg text-[10px] font-semibold"
+                                  style={{ background: '#EEF2FB', color: C.indigo }}
+                                >
+                                  Joindre le justificatif
+                                </button>
+                              </div>
+
+                              {docs.length === 0 ? (
+                                <div className="p-3 rounded-xl text-[10px] text-center" style={{ background: '#FAFAFC', color: C.sub }}>
+                                  Aucun justificatif associé à ce point.
+                                </div>
+                              ) : (
+                                docs.map((doc) => (
+                                  <div key={doc.id} className="p-2.5 rounded-xl border" style={{ borderColor: C.line, background: '#fff' }}>
+                                    <a href={doc.url} target="_blank" rel="noreferrer" className="text-[10px] font-semibold underline" style={{ color: C.indigo }}>
+                                      {doc.titre}
+                                    </a>
+                                    <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                                      Ajouté par {doc.ajoutePar || 'Rapporteur'}
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="rounded-2xl border overflow-hidden flex flex-col" style={{ borderColor: C.line, minHeight: 330 }}>
+                            <div className="p-3 flex items-center justify-between gap-3" style={{ background: '#F6F8FC', borderBottom: `1px solid ${C.line}` }}>
+                              <div className="flex items-center gap-2">
+                                <MessageSquare size={15} style={{ color: C.indigo }} />
+                                <div>
+                                  <div className="text-xs font-bold" style={{ color: C.ink }}>Discussion du comité</div>
+                                  <div className="text-[9px]" style={{ color: C.sub }}>Observations relatives au point sélectionné</div>
+                                </div>
+                              </div>
+                              <Badge tone="slate">{discussions.length} message(s)</Badge>
+                            </div>
+
+                            <div className="p-3 space-y-2 flex-1 overflow-auto" style={{ maxHeight: 220, background: '#fff' }}>
+                              {discussions.length === 0 ? (
+                                <div className="text-[10px] p-4 text-center" style={{ color: C.sub }}>
+                                  Aucun échange pour le moment.
+                                </div>
+                              ) : (
+                                discussions.map((item) => (
+                                  <div key={item.id} className="p-2.5 rounded-xl" style={{ background: '#F6F8FC' }}>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="text-[10px] font-bold" style={{ color: C.navy }}>{item.auteur}</div>
+                                      <div className="text-[8px]" style={{ color: C.sub, ...F_MONO }}>
+                                        {new Date(item.creeAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                                      </div>
+                                    </div>
+                                    <div className="text-[10px] mt-1.5" style={{ color: C.ink }}>{item.texte}</div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+
+                            <div className="p-3 border-t" style={{ borderColor: C.line, background: '#FAFBFD' }}>
+                              <div className="flex gap-2">
+                                <input
+                                  value={discussionAgendaDrafts[point.id] || ''}
+                                  onChange={(event) => setDiscussionAgendaDrafts((current) => ({ ...current, [point.id]: event.target.value }))}
+                                  placeholder="Ajouter une observation"
+                                  className="flex-1 min-w-0 px-3 py-2 rounded-xl border text-[10px]"
+                                  style={{ borderColor: C.line, background: '#fff' }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => envoyerDiscussionAgenda(point.id)}
+                                  className="px-3 py-2 rounded-xl text-[10px] font-semibold"
+                                  style={{ background: C.navy, color: '#fff' }}
+                                >
+                                  Publier
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="rounded-2xl border overflow-hidden" style={{ borderColor: C.line }}>
+                          <div className="p-3 flex items-center justify-between gap-3 flex-wrap" style={{ background: '#F6F8FC', borderBottom: `1px solid ${C.line}` }}>
+                            <div>
+                              <div className="text-xs font-bold" style={{ color: C.ink }}>Vote du comité</div>
+                              <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                                Seuls les membres présents participent au vote. Le quorum conditionne l&apos;enregistrement.
+                              </div>
+                            </div>
+                            <div className="flex gap-2 flex-wrap">
+                              <Badge tone={vote.resultat === 'Adopté' ? 'teal' : vote.resultat === 'Rejeté' ? 'coral' : 'gold'}>{vote.resultat}</Badge>
+                              <Badge tone="slate">Pour {vote.pour} · Contre {vote.contre} · Abst. {vote.abstention}</Badge>
+                            </div>
+                          </div>
+
+                          <div className="p-3 md:p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {participants.filter((participant) => participant.present).map((participant) => (
+                              <label key={participant.id} className="p-3 rounded-xl border text-[10px]" style={{ borderColor: C.line, background: '#fff', color: C.sub }}>
+                                <span className="block font-semibold" style={{ color: C.ink }}>{participant.nom}</span>
+                                <span className="block text-[9px] mt-0.5">{participant.fonction}</span>
+                                <select
+                                  disabled={!quorumAtteint}
+                                  value={(point.votes || {})[participant.id] || ''}
+                                  onChange={(event) => voterPointPlacement(point.id, participant.id, event.target.value)}
+                                  className="block w-full mt-2 px-2 py-2 rounded-lg border bg-white"
+                                  style={{ borderColor: C.line }}
+                                >
+                                  <option value="">Non exprimé</option>
+                                  <option value="pour">Pour</option>
+                                  <option value="contre">Contre</option>
+                                  <option value="abstention">Abstention</option>
+                                </select>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    </Card>
+                  );
+                })() : (
+                  <Card className="p-8 text-center">
+                    <div className="text-sm font-semibold" style={{ color: C.ink }}>Aucun point sélectionné</div>
+                    <div className="text-xs mt-1" style={{ color: C.sub }}>Ajoutez un point à l&apos;ordre du jour pour commencer.</div>
+                  </Card>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
+
+        {onglet === 'analyse' && (
+          <div className="p-4 md:p-5 space-y-4">
+            <div className="p-3 rounded-xl text-xs" style={{ background: '#F4F7FB', color: C.sub }}>
+              <b style={{ color: C.ink }}>Grille de lecture institutionnelle :</b> les décisions doivent être rapprochées des décaissements prévisibles, des prestations et sinistres à payer, des appels de fonds, des échéances de dette, des besoins de fonds de roulement et des limites de risque. Les horizons sont appréciés selon les engagements réels de l’institution, pas uniquement selon le rendement attendu. Les alertes par horizon sont déclenchées au-delà de ±1 point de pourcentage ; les classes interdites (maximum 0 %) restent sans tolérance.
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              {(conformite.horizonSummary || []).map((horizon) => {
+                const over = horizon.gapAmount > 0;
+                const aligned = !clientHorizonGapExceedsTolerance(horizon.gapPct);
+                return (
+                  <div key={horizon.id} className="p-4 rounded-2xl border"
+                    style={{ borderColor: aligned ? '#BFE6D9' : over ? '#F1C5BF' : '#E7D9B7', background: aligned ? '#F2FBF7' : over ? '#FFF8F6' : '#FFFCF5' }}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div><div className="text-sm font-bold" style={{ color: C.ink }}>{horizon.label}</div><div className="text-[9px]" style={{ color: C.gold }}>{horizon.plage}</div></div>
+                      <Badge tone={aligned ? 'teal' : over ? 'coral' : 'gold'}>{aligned ? 'Dans la tolérance' : over ? 'Au-dessus' : 'En-dessous'}</Badge>
                     </div>
                     <div className="grid grid-cols-2 gap-2 mt-3 text-[10px]">
-                      <div>
-                        <span style={{ color: C.sub }}>Politique</span>
-                        <div className="font-bold" style={{ color: C.ink }}>
-                          {horizon.resourcePct.toFixed(1)} %
-                        </div>
-                      </div>
-                      <div>
-                        <span style={{ color: C.sub }}>Réel</span>
-                        <div className="font-bold" style={{ color: C.ink }}>
-                          {horizon.actualPct.toFixed(1)} %
-                        </div>
-                      </div>
+                      <div><span style={{ color: C.sub }}>Politique</span><div className="font-bold" style={{ color: C.ink }}>{horizon.resourcePct.toFixed(1)} %</div></div>
+                      <div><span style={{ color: C.sub }}>Réel</span><div className="font-bold" style={{ color: C.ink }}>{horizon.actualPct.toFixed(1)} %</div></div>
                     </div>
-                    <div className="text-[10px] mt-2" style={{ color: C.sub }}>
-                      Écart : {horizon.gapPct >= 0 ? '+' : ''}
-                      {horizon.gapPct.toFixed(1)} pt(s) ·{' '}
-                      {fmt(Math.round(Math.abs(horizon.gapAmount)))} {devise}
-                    </div>
+                    <div className="text-[10px] mt-2" style={{ color: C.sub }}>Écart : {horizon.gapPct >= 0 ? '+' : ''}{horizon.gapPct.toFixed(1)} pt(s) · {fmt(Math.round(Math.abs(horizon.gapAmount)))} {devise}</div>
                   </div>
                 );
               })}
@@ -46136,347 +48123,116 @@ ${decisionsRows}
 
             {conformite.alerts.length ? (
               <div className="overflow-x-auto border rounded-2xl" style={{ borderColor: C.line }}>
-                <table className="w-full" style={{ minWidth: 1180 }}>
-                  <thead style={{ background: '#FAFBFD' }}>
-                    <tr>
-                      <Th>Priorité</Th>
-                      <Th>Périmètre</Th>
-                      <Th>Horizon</Th>
-                      <Th>Classe</Th>
-                      <Th>Situation</Th>
-                      <Th>Minimum</Th>
-                      <Th>Maximum</Th>
-                      <Th>Correction indicative</Th>
-                      <Th>Lecture</Th>
+                <table className="w-full" style={{ minWidth: 1100 }}>
+                  <thead style={{ background: '#FAFBFD' }}><tr>
+                    <Th>Priorité</Th><Th>Périmètre</Th><Th>Horizon</Th><Th>Classe</Th><Th>Réel</Th><Th>Minimum</Th><Th>Maximum</Th><Th>Correction indicative</Th><Th>Analyse</Th>
+                  </tr></thead>
+                  <tbody>{conformite.alerts.map((alert) => (
+                    <tr key={alert.id} style={{ borderTop: `1px solid ${C.line}` }}>
+                      <Td><Badge tone={alert.severity === 'critique' ? 'coral' : 'gold'}>{alert.severity === 'critique' ? 'Haute' : 'Normale'}</Badge></Td>
+                      <Td>{alert.scope}</Td><Td>{alert.horizonLabel}</Td><Td className="font-semibold">{alert.classe}</Td>
+                      <Td mono>{alert.currentPct.toFixed(1)} %</Td><Td mono>{alert.minPct.toFixed(1)} %</Td><Td mono>{alert.maxPct.toFixed(1)} %</Td>
+                      <Td mono>{fmt(Math.round(alert.correctionAmount))} {devise}</Td>
+                      <Td><div className="text-[10px] max-w-sm" style={{ color: C.sub }}>{alert.message}</div></Td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {conformite.alerts.map((alert) => (
-                      <tr key={alert.id} style={{ borderTop: `1px solid ${C.line}` }}>
-                        <Td>
-                          <Badge tone={alert.severity === 'critique' ? 'coral' : 'gold'}>
-                            {alert.severity === 'critique' ? 'Haute' : 'Normale'}
-                          </Badge>
-                        </Td>
-                        <Td>{alert.scope}</Td>
-                        <Td>
-                          <div className="font-semibold">{alert.horizonLabel}</div>
-                          {alert.plage && (
-                            <div className="text-[9px]" style={{ color: C.sub }}>
-                              {alert.plage}
-                            </div>
-                          )}
-                        </Td>
-                        <Td className="font-semibold">{alert.classe}</Td>
-                        <Td mono>{alert.currentPct.toFixed(1)} %</Td>
-                        <Td mono>{alert.minPct.toFixed(1)} %</Td>
-                        <Td mono>{alert.maxPct.toFixed(1)} %</Td>
-                        <Td mono>
-                          {fmt(Math.round(alert.correctionAmount))} {devise}
-                        </Td>
-                        <Td>
-                          <div className="text-[10px] max-w-sm" style={{ color: C.sub }}>
-                            {alert.message}
-                          </div>
-                        </Td>
-                      </tr>
-                    ))}
-                  </tbody>
+                  ))}</tbody>
                 </table>
               </div>
             ) : (
-              <div
-                className="p-8 text-center rounded-2xl border text-sm"
-                style={{ borderColor: '#BFE6D9', background: '#F2FBF7', color: C.teal }}
-              >
-                Aucun dépassement ni sous-allocation significative n&apos;est détecté.
+              <div className="p-8 text-center rounded-2xl border text-sm" style={{ borderColor: '#BFE6D9', background: '#F2FBF7', color: C.teal }}>
+                Aucun dépassement ni sous-allocation significative n’est détecté par les données disponibles.
               </div>
             )}
           </div>
         )}
 
-        {onglet === 'reajustements' && (
+        {onglet === 'decisions' && (
           <div className="p-4 md:p-5 space-y-3">
-            <div>
-              <Eyebrow>Propositions automatiques</Eyebrow>
-              <div className="text-sm font-bold" style={{ color: C.ink }}>
-                Réajustements à soumettre au comité
-              </div>
-              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
-                Les montants proposés correspondent aux écarts nécessaires pour
-                revenir à la borne ou à la taille de poche définie. Ils ne sont
-                jamais exécutés automatiquement.
-              </div>
+            <div className="p-3 rounded-xl text-xs" style={{ background: '#F4F7FB', color: C.sub }}>
+              <b style={{ color: C.ink }}>Décisions attendues :</b> renforcer ou réduire une poche de liquidité, conserver une réserve de sécurité, échelonner les échéances, faire correspondre les actifs aux engagements, réallouer les ressources ou différer un placement si les besoins de trésorerie ne sont pas couverts. Le comité ne valide pas ici le choix d’un titre ou d’un émetteur.
             </div>
-
-            {conformite.proposals.map((proposal) => {
+            {proposals.length ? proposals.map((proposal) => {
               const decision = decisionDe(proposal);
               return (
                 <Card key={proposal.id} className="p-4">
-                  <div className="flex items-start justify-between gap-4 flex-wrap">
+                  <div className="flex items-start justify-between gap-3 flex-wrap">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <Badge tone={proposal.priorite === 'Haute' ? 'coral' : 'gold'}>
-                          {proposal.priorite}
-                        </Badge>
+                        <Badge tone={proposal.priorite === 'Haute' ? 'coral' : 'gold'}>{proposal.priorite}</Badge>
                         <Badge tone="navy">{proposal.horizonLabel}</Badge>
-                        <span className="text-[10px] font-semibold" style={{ color: C.sub }}>
-                          {proposal.scope}
-                        </span>
+                        <span className="text-[10px] font-semibold" style={{ color: C.sub }}>{proposal.scope}</span>
                       </div>
-                      <div className="text-sm font-bold mt-2" style={{ color: C.ink }}>
-                        {proposal.action} · {proposal.classe}
-                      </div>
-                      <div className="text-[10px] mt-1 max-w-3xl" style={{ color: C.sub }}>
-                        {proposal.justification}
-                      </div>
+                      <div className="text-sm font-bold mt-2" style={{ color: C.ink }}>{proposal.action} · {proposal.classe}</div>
+                      <div className="text-[10px] mt-1" style={{ color: C.sub }}>{proposal.justification}</div>
                     </div>
-
                     <div className="text-right shrink-0">
-                      <div className="text-[9px]" style={{ color: C.sub }}>
-                        Montant indicatif
-                      </div>
-                      <div className="text-sm font-bold" style={{ color: C.ink, ...F_MONO }}>
-                        {fmt(Math.round(proposal.montant))} {proposal.devise}
-                      </div>
-                      <Badge
-                        tone={
-                          decision.statut === 'Adoptée'
-                            ? 'teal'
-                            : decision.statut === 'Rejetée'
-                            ? 'coral'
-                            : decision.statut === 'Ajournée'
-                            ? 'gold'
-                            : 'slate'
-                        }
-                      >
-                        {decision.statut}
-                      </Badge>
+                      <div className="text-[9px]" style={{ color: C.sub }}>Montant indicatif</div>
+                      <div className="text-sm font-bold" style={{ color: C.ink, ...F_MONO }}>{fmt(Math.round(proposal.montant))} {proposal.devise}</div>
+                      <Badge tone={decision.statut === 'Adoptée' ? 'teal' : decision.statut === 'Rejetée' ? 'coral' : decision.statut === 'Ajournée' ? 'gold' : 'slate'}>{decision.statut}</Badge>
                     </div>
                   </div>
-
-                  <div
-                    className="mt-3 p-3 rounded-xl text-[10px]"
-                    style={{ background: '#F7F9FD', color: C.sub }}
-                  >
-                    <b style={{ color: C.ink }}>Cible indicative :</b>{' '}
-                    {proposal.cible}
+                  <div className="mt-3 p-3 rounded-xl text-[10px]" style={{ background: '#F7F9FD', color: C.sub }}>
+                    <b style={{ color: C.ink }}>Cible indicative :</b> {proposal.cible}
+                  </div>
+                  <textarea rows={2} value={commentaires[proposal.id] ?? decision.commentaire ?? ''}
+                    onChange={(event) => setCommentaires((current) => ({ ...current, [proposal.id]: event.target.value }))}
+                    placeholder="Motivation, condition de liquidité, réserve minimale, responsable et échéance..."
+                    className="w-full mt-3 px-3 py-2 rounded-xl border text-xs" style={{ borderColor: C.line }} />
+                  <div className="flex gap-2 flex-wrap mt-3">
+                    <Btn disabled={!quorumAtteint} onClick={() => statuer(proposal, 'Adoptée')}>Adopter</Btn>
+                    <button type="button" disabled={!quorumAtteint} onClick={() => statuer(proposal, 'Rejetée')}
+                      className="px-3 py-2 rounded-lg text-[10px] font-semibold disabled:opacity-40" style={{ background: '#FFF0ED', color: C.coral }}>Rejeter</button>
+                    <button type="button" disabled={!quorumAtteint} onClick={() => statuer(proposal, 'Ajournée')}
+                      className="px-3 py-2 rounded-lg text-[10px] font-semibold disabled:opacity-40" style={{ background: '#FBF1DD', color: '#8A6A16' }}>Ajourner</button>
+                    {decision.statut === 'Adoptée' && (
+                      <button type="button" onClick={() => goClient('client-investment-simulation', {
+                        source: 'placement-committee',
+                        committeeDecisionId: proposal.id,
+                        classeActif: proposal.classe === 'Ensemble de la poche' ? undefined : proposal.classe,
+                        sens: proposal.sens,
+                        montantIndicatif: Number(proposal.montant || 0),
+                        devise: proposal.devise,
+                        horizonPlacement: proposal.horizon,
+                        justification: decision.commentaire || proposal.justification,
+                      })} className="px-3 py-2 rounded-lg text-[10px] font-semibold" style={{ background: '#EEF2FB', color: C.indigo }}>
+                        Préparer une simulation de réallocation →
+                      </button>
+                    )}
                   </div>
                 </Card>
               );
-            })}
-          </div>
-        )}
-
-        {onglet === 'seance' && (
-          <div className="p-4 md:p-5 space-y-4">
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-              <Card className="p-4 lg:col-span-1">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <Eyebrow>Présences</Eyebrow>
-                    <div className="text-sm font-bold" style={{ color: C.ink }}>
-                      Quorum du Comité de placement
-                    </div>
-                  </div>
-                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
-                    {presents}/{participants.length}
-                  </Badge>
-                </div>
-
-                <div className="space-y-2 mt-3">
-                  {participants.map((participant) => (
-                    <label
-                      key={participant.id}
-                      className="flex items-center gap-3 p-3 rounded-xl border"
-                      style={{
-                        borderColor: participant.present ? '#BFE6D9' : C.line,
-                        background: participant.present ? '#F2FBF7' : '#fff',
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={participant.present}
-                        onChange={() =>
-                          setParticipants((current) =>
-                            current.map((item) =>
-                              item.id === participant.id
-                                ? { ...item, present: !item.present }
-                                : item
-                            )
-                          )
-                        }
-                      />
-                      <div>
-                        <div className="text-xs font-semibold" style={{ color: C.ink }}>
-                          {participant.nom}
-                        </div>
-                        <div className="text-[9px]" style={{ color: C.sub }}>
-                          {participant.fonction}
-                        </div>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-              </Card>
-
-              <Card className="p-4 lg:col-span-2">
-                <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <div>
-                    <Eyebrow>Décisions de réajustement</Eyebrow>
-                    <div className="text-sm font-bold" style={{ color: C.ink }}>
-                      Statuer sur les propositions
-                    </div>
-                    <div className="text-[10px] mt-1" style={{ color: C.sub }}>
-                      Le comité peut adopter, rejeter ou ajourner chaque mesure.
-                    </div>
-                  </div>
-                  <Badge tone={quorumAtteint ? 'teal' : 'coral'}>
-                    {quorumAtteint ? 'Quorum atteint' : 'Quorum requis'}
-                  </Badge>
-                </div>
-
-                <div className="space-y-3 mt-4">
-                  {conformite.proposals.map((proposal) => {
-                    const decision = decisionDe(proposal);
-                    return (
-                      <div
-                        key={proposal.id}
-                        className="p-3 rounded-xl border"
-                        style={{ borderColor: C.line }}
-                      >
-                        <div className="flex items-start justify-between gap-3 flex-wrap">
-                          <div>
-                            <div className="text-xs font-bold" style={{ color: C.ink }}>
-                              {proposal.id} · {proposal.action} · {proposal.classe}
-                            </div>
-                            <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-                              {proposal.horizonLabel} · {fmt(Math.round(proposal.montant))}{' '}
-                              {proposal.devise}
-                            </div>
-                          </div>
-
-                          <div className="flex gap-2 flex-wrap">
-                            <button
-                              type="button"
-                              disabled={!quorumAtteint}
-                              onClick={() => statuer(proposal, 'Adoptée')}
-                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
-                              style={{ background: '#E4F5EF', color: C.teal }}
-                            >
-                              Adopter
-                            </button>
-                            <button
-                              type="button"
-                              disabled={!quorumAtteint}
-                              onClick={() => statuer(proposal, 'Rejetée')}
-                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
-                              style={{ background: '#FFF0ED', color: C.coral }}
-                            >
-                              Rejeter
-                            </button>
-                            <button
-                              type="button"
-                              disabled={!quorumAtteint}
-                              onClick={() => statuer(proposal, 'Ajournée')}
-                              className="px-3 py-1.5 rounded-lg text-[10px] font-semibold"
-                              style={{ background: '#FBF1DD', color: '#8A6A16' }}
-                            >
-                              Ajourner
-                            </button>
-                          </div>
-                        </div>
-
-                        <textarea
-                          rows={2}
-                          value={decision.commentaire || ''}
-                          onChange={(event) =>
-                            commenterDecision(proposal, event.target.value)
-                          }
-                          placeholder="Motivation, condition, échéance, responsable..."
-                          className="w-full mt-2 px-3 py-2 rounded-xl border text-xs"
-                          style={{ borderColor: C.line }}
-                        />
-
-                        {decision.statut === 'Adoptée' && (
-                          <button
-                            type="button"
-                            onClick={() => envoyerVersSimulation(proposal)}
-                            className="mt-2 text-[10px] font-bold"
-                            style={{ color: C.indigo }}
-                          >
-                            Simuler le réajustement adopté →
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </Card>
-            </div>
-
-            <Card className="p-4">
-              <label>
-                <span className="block text-[10px] font-semibold mb-1" style={{ color: C.sub }}>
-                  Observations générales du comité
-                </span>
-                <textarea
-                  rows={4}
-                  value={commentaireSeance}
-                  onChange={(event) => setCommentaireSeance(event.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border text-xs"
-                  style={{ borderColor: C.line }}
-                  placeholder="Synthèse des arbitrages, conditions, calendrier de mise en conformité..."
-                />
-              </label>
-
-              <div className="flex justify-end mt-3">
-                <Btn onClick={genererPv}>Générer le PV du Comité de placement</Btn>
+            }) : (
+              <div className="p-8 text-center rounded-xl text-xs" style={{ background: '#FAFAFC', color: C.sub }}>
+                Aucune proposition de réajustement n’est générée à partir des données actuellement disponibles.
               </div>
-            </Card>
+            )}
           </div>
         )}
 
         {onglet === 'historique' && (
           <div className="p-4 md:p-5 space-y-3">
-            <div>
-              <Eyebrow>Traçabilité</Eyebrow>
-              <div className="text-sm font-bold" style={{ color: C.ink }}>
-                Historique des Comités de placement
-              </div>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div><Eyebrow>Traçabilité des décisions</Eyebrow><div className="text-sm font-bold" style={{ color: C.ink }}>Historique des séances et procès-verbaux</div></div>
+              <Btn onClick={genererPv}>Finaliser le PV de la séance</Btn>
             </div>
-
             {(stockage.seances || []).length === 0 ? (
-              <div
-                className="p-8 rounded-xl text-center text-xs"
-                style={{ background: '#FAFAFC', color: C.sub }}
-              >
-                Aucun PV de Comité de placement archivé.
-              </div>
+              <div className="p-8 rounded-xl text-center text-xs" style={{ background: '#FAFAFC', color: C.sub }}>Aucun PV de Comité de placement archivé.</div>
             ) : (
               (stockage.seances || []).map((archive) => {
-                const nbAdoptees = Object.values(
-                  archive.decisions || {}
-                ).filter((decision) => decision?.statut === 'Adoptée').length;
+                const nbAdoptees = Object.values(archive.decisions || {}).filter((decision) => decision?.statut === 'Adoptée').length;
                 return (
                   <Card key={archive.id} className="p-4">
                     <div className="flex items-start justify-between gap-4 flex-wrap">
                       <div>
-                        <div className="text-sm font-bold" style={{ color: C.ink }}>
-                          Comité de placement · {archive.date}
-                        </div>
-                        <div className="text-[10px] mt-1" style={{ color: C.sub }}>
-                          {archive.presents} présent(s) ·{' '}
-                          {archive.alertes?.length || 0} écart(s) examinés
-                        </div>
+                        <div className="text-sm font-bold" style={{ color: C.ink }}>{archive.seance?.titre || 'Comité de placement'} · {formatPvDate(archive.date)}</div>
+                        <div className="text-[10px] mt-1" style={{ color: C.sub }}>{archive.presents} présent(s) · {archive.alertes?.length || 0} écart(s) examinés · {archive.agenda?.length || 0} point(s) à l’ordre du jour</div>
                       </div>
-                      <div className="flex gap-2">
-                        <Badge tone={archive.quorumAtteint ? 'teal' : 'coral'}>
-                          {archive.quorumAtteint ? 'Quorum atteint' : 'Quorum non atteint'}
-                        </Badge>
+                      <div className="flex gap-2 flex-wrap">
+                        <Badge tone={archive.quorumAtteint ? 'teal' : 'coral'}>{archive.quorumAtteint ? 'Quorum atteint' : 'Quorum non atteint'}</Badge>
                         <Badge tone="navy">{nbAdoptees} décision(s) adoptée(s)</Badge>
                       </div>
                     </div>
+                    <div className="text-[10px] mt-2" style={{ color: C.sub }}>Président : {archive.seance?.president || '—'} · Rapporteur : {archive.seance?.rapporteur || '—'}</div>
                   </Card>
                 );
               })
@@ -46485,20 +48241,17 @@ ${decisionsRows}
         )}
       </Card>
 
-      <div
-        className="p-3 rounded-xl text-[10px]"
-        style={{ background: '#FBF7EE', color: C.sub }}
-      >
-        <b style={{ color: C.ink }}>Rôle du Comité de placement :</b>{' '}
-        constater les écarts de politique, examiner les corrections proposées,
-        statuer sur les réallocations et organiser le retour en conformité.
-        Il ne remplace pas le Comité d&apos;investissement, qui reste centré sur
-        les décisions d&apos;investissement et le choix des opportunités.
+      <div className="p-3 rounded-xl text-[10px]" style={{ background: '#FBF7EE', color: C.sub }}>
+        <b style={{ color: C.ink }}>Périmètre de gouvernance :</b>{' '}
+        le Comité de placement pilote l’adéquation entre ressources, trésorerie, engagements
+        et horizons de placement. Le Comité d’investissement conserve la responsabilité de
+        l’analyse des opportunités, du choix des instruments et de la décision d’investissement.
+        Une décision adoptée ici prépare une simulation de réallocation ; elle ne transmet aucun
+        ordre et ne déclenche aucune opération automatiquement.
       </div>
     </div>
   );
 }
-
 
 /* ---------------- COMITÉ D'INVESTISSEMENT — GESTION LIBRE ----------------
  *
@@ -46525,6 +48278,7 @@ const clientLoadInvestmentCommittee = () => {
         ? saved.propositions
         : [],
       seances: Array.isArray(saved?.seances) ? saved.seances : [],
+      agenda: Array.isArray(saved?.agenda) ? saved.agenda : [],
     };
   } catch {
     return { propositions: [], seances: [] };
@@ -49634,7 +51388,7 @@ section{page-break-inside:avoid;border-bottom:1px solid #e5e7eb;padding-bottom:9
 }
 
 
-function ClientDisinvestmentPlan({ goClient, devise }) {
+function ClientDisinvestmentPlan({ goClient, devise, orders=[] }) {
   const portefeuilles = clientGetPortfolios();
   const [devisePlan, setDevisePlan] = useState(devise);
   const [criteres] = useState(() => clientLoadInvestmentCriteria());
@@ -49945,6 +51699,7 @@ function ClientDisinvestmentPlan({ goClient, devise }) {
       <ClientBreadcrumb
         items={['Espace Client', 'Gestion libre', 'Plan de désinvestissement']}
       />
+      <ClientForecastReadOnly portefeuilles={portefeuilles} orders={orders} devise={devisePlan} goClient={goClient}/>
 
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
@@ -50218,7 +51973,7 @@ function ClientDisinvestmentPlan({ goClient, devise }) {
 }
 
 
-function ClientInvestmentSimulation({ devise, orders = [], ctx = {} }) {
+function ClientInvestmentSimulation({ devise, orders = [], ctx = {}, goClient }) {
   const portefeuilles = clientGetPortfolios();
   const portefeuilleInitial =
     portefeuilles.find((item) => item.id === ctx?.portefeuilleId) ||
@@ -50337,6 +52092,7 @@ function ClientInvestmentSimulation({ devise, orders = [], ctx = {} }) {
   return (
     <div className="space-y-5">
       <ClientBreadcrumb items={['Espace Client', "Simulation d'investissement"]} />
+      <ClientForecastReadOnly portefeuilles={portefeuilles} orders={orders} devise={devise} goClient={goClient}/>
 
       {ctx?.source === 'disinvestment-plan' && (
         <Card className="p-4" style={{ borderColor: '#F1C5BF', background: '#FFF7F5' }}>
@@ -50664,6 +52420,8 @@ function ClientInvestmentSimulation({ devise, orders = [], ctx = {} }) {
 }
 
 function ClientPortfolios({ devise, orders }) {
+  const typeInstitution = clientLoadInstitutionType();
+  const [forecastSettings, updateForecastSettings] = useClientForecastSettings(typeInstitution);
   const [paysFiltre, setPaysFiltre] = useState('Tous');
   const [ajoutSgiOuvert, setAjoutSgiOuvert] = useState(false);
   const [fichierSgi, setFichierSgi] = useState(null);
@@ -50859,6 +52617,12 @@ function ClientPortfolios({ devise, orders }) {
           du compte ou, à défaut, sur au moins 36 mois.
         </div>
       </Card>
+
+      {clientHasForecast(typeInstitution) && (
+        <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
+          <ClientInstitutionFlowImport key={typeInstitution} type={typeInstitution} settings={forecastSettings} update={updateForecastSettings}/>
+        </Card>
+      )}
 
       <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
         <div className="flex items-end justify-between gap-4 flex-wrap">
@@ -61324,6 +63088,7 @@ export default function App() {
                 )}
                 {clientScreen === 'client-investment-simulation' && (
                   <ClientInvestmentSimulation
+                    goClient={goClient}
                     devise={siteDevise}
                     orders={clientOrders}
                     ctx={clientCtx}
@@ -61332,6 +63097,7 @@ export default function App() {
                 {clientScreen === 'client-disinvestment-plan' && (
                   <ClientDisinvestmentPlan
                     goClient={goClient}
+                    orders={clientOrders}
                     devise={siteDevise}
                   />
                 )}
@@ -61339,6 +63105,7 @@ export default function App() {
                   <ClientPlacementCommittee
                     goClient={goClient}
                     devise={siteDevise}
+                    orders={clientOrders}
                   />
                 )}
                 {clientScreen === 'client-investment-committee' && (
