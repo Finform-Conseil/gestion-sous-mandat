@@ -134,6 +134,869 @@ const gsmOperationalRequest = async (
 const loadGsmOperationalSnapshot = () =>
   gsmOperationalRequest('/api/snapshot');
 
+/* ---------------------- DATA LAYER GSM — DEMO / AUTO / PRODUCTION ----------------------
+ *
+ * Cette couche centralise progressivement l'accès aux données de TOUS les modules.
+ * Le frontend ne se connecte jamais directement à PostgreSQL/MySQL : il dialogue
+ * uniquement avec le backend via HTTP.
+ *
+ * VITE_GSM_DATA_MODE :
+ * - demo       : données locales/simulées uniquement ;
+ * - auto       : API prioritaire + cache/fallback local si indisponible ;
+ * - production : API réelle attendue ; les erreurs de synchronisation sont signalées.
+ *
+ * VITE_GSM_STATE_PATH :
+ * endpoint de persistance générique des états encore historiques/localStorage.
+ * Contrat recommandé :
+ *   GET  /api/v1/state
+ *        -> { items: { "<storageKey>": <value>, ... }, generatedAt: "..." }
+ *   PUT  /api/v1/state/<storageKey>
+ *        body { value: <json|string|number|boolean|null>, updatedAt: "..." }
+ *
+ * Cette passerelle permet de migrer sans réécrire immédiatement les dizaines
+ * d'écrans existants. À terme, les domaines critiques (ordres, comités, documents,
+ * politiques, etc.) pourront disposer d'endpoints métier dédiés tout en conservant
+ * la même API frontend.
+ */
+const GSM_DATA_MODE = String(
+  import.meta?.env?.VITE_GSM_DATA_MODE ||
+    (typeof process !== 'undefined'
+      ? process?.env?.NEXT_PUBLIC_GSM_DATA_MODE
+      : null) ||
+    import.meta?.env?.VITE_GSM_REPORT_DATA_MODE ||
+    'auto'
+)
+  .trim()
+  .toLowerCase();
+
+/*
+ * Configuration de déploiement recommandée :
+ *
+ * VITE_GSM_DATA_MODE=production
+ * VITE_GSM_API_URL=https://api.votre-domaine.com
+ * VITE_GSM_STATE_PATH=/api/v1/state
+ * VITE_GSM_REPORT_DATA_MODE=production
+ * VITE_GSM_REPORTING_PATH=/api/v1/portfolio-reporting/analysis/
+ * VITE_GSM_MARKET_DATA_MODE=production
+ * VITE_GSM_MARKET_API_URL=https://market-api.votre-domaine.com
+ */
+const GSM_STATE_PATH =
+  import.meta?.env?.VITE_GSM_STATE_PATH ||
+  (typeof process !== 'undefined'
+    ? process?.env?.NEXT_PUBLIC_GSM_STATE_PATH
+    : null) ||
+  '/api/v1/state';
+
+const gsmDataMode = () =>
+  ['demo', 'auto', 'production'].includes(GSM_DATA_MODE)
+    ? GSM_DATA_MODE
+    : 'auto';
+
+const gsmStateEligibleKey = (key) => {
+  const value = String(key || '');
+  return (
+    value.startsWith('opcvm-gsm-') ||
+    value.startsWith('gsm-forecast-v1-') ||
+    value === 'afrimarket-decisions-comite-v1'
+  );
+};
+
+const gsmDecodeStoredValue = (rawValue) => {
+  if (rawValue === null || rawValue === undefined) return null;
+  if (typeof rawValue !== 'string') return rawValue;
+  try {
+    return JSON.parse(rawValue);
+  } catch {
+    return rawValue;
+  }
+};
+
+const gsmEncodeStoredValue = (value) =>
+  typeof value === 'string' ? value : JSON.stringify(value);
+
+const GSM_STATE_SYNC_TIMERS = new Map();
+const GSM_STATE_SYNC_STATUS = new Map();
+
+const gsmStateEndpoint = (key = '') =>
+  key
+    ? `${GSM_STATE_PATH.replace(/\/$/, '')}/${encodeURIComponent(String(key))}`
+    : GSM_STATE_PATH.replace(/\/$/, '');
+
+const gsmWritePersistentStateRemote = async (key, rawValue) => {
+  if (gsmDataMode() === 'demo' || !gsmStateEligibleKey(key)) return null;
+
+  const body = {
+    value: gsmDecodeStoredValue(rawValue),
+    updatedAt: new Date().toISOString(),
+  };
+
+  try {
+    const result = await gsmOperationalRequest(gsmStateEndpoint(key), {
+      method: 'PUT',
+      body,
+      adminKey: getGsmOperationalWriteKey?.() || null,
+    });
+    GSM_STATE_SYNC_STATUS.set(String(key), {
+      status: 'synced',
+      at: new Date().toISOString(),
+      error: null,
+    });
+    return result;
+  } catch (error) {
+    GSM_STATE_SYNC_STATUS.set(String(key), {
+      status: 'error',
+      at: new Date().toISOString(),
+      error: error?.message || 'Synchronisation impossible',
+    });
+
+    if (gsmDataMode() === 'production') {
+      console.error(
+        `[GSM DATA] Échec de synchronisation production pour ${key}:`,
+        error
+      );
+    } else {
+      console.warn(
+        `[GSM DATA] API indisponible pour ${key}; cache local conservé.`,
+        error
+      );
+    }
+    return null;
+  }
+};
+
+const gsmSchedulePersistentStateSync = (key, rawValue) => {
+  if (
+    typeof window === 'undefined' ||
+    gsmDataMode() === 'demo' ||
+    !gsmStateEligibleKey(key)
+  ) {
+    return;
+  }
+
+  const timerKey = String(key);
+  const previous = GSM_STATE_SYNC_TIMERS.get(timerKey);
+  if (previous) window.clearTimeout(previous);
+
+  const timer = window.setTimeout(() => {
+    GSM_STATE_SYNC_TIMERS.delete(timerKey);
+    void gsmWritePersistentStateRemote(timerKey, rawValue);
+  }, 450);
+
+  GSM_STATE_SYNC_TIMERS.set(timerKey, timer);
+};
+
+/*
+ * Remplace de manière transparente window.localStorage.setItem dans les modules.
+ * Le stockage navigateur devient un cache de compatibilité, tandis que l'API peut
+ * devenir la source de vérité en auto/production.
+ */
+const gsmPersistStorageKey = (key, rawValue) => {
+  if (typeof window === 'undefined') return;
+
+  try {
+    window.localStorage.setItem(String(key), String(rawValue));
+  } catch (error) {
+    console.warn('[GSM DATA] Cache navigateur indisponible :', error);
+  }
+
+  gsmSchedulePersistentStateSync(key, rawValue);
+};
+
+const gsmNormalizeStateSnapshot = (payload) => {
+  const root = payload?.data || payload?.result || payload || {};
+  const items =
+    root.items ||
+    root.state ||
+    root.states ||
+    root.persistentState ||
+    root.persistent_state ||
+    {};
+
+  if (Array.isArray(items)) {
+    return Object.fromEntries(
+      items
+        .filter((item) => item && item.key)
+        .map((item) => [String(item.key), item.value])
+    );
+  }
+
+  return items && typeof items === 'object' ? items : {};
+};
+
+const gsmHydratePersistentState = async (snapshotState = null) => {
+  if (typeof window === 'undefined' || gsmDataMode() === 'demo') {
+    return { loaded: 0, source: 'demo' };
+  }
+
+  try {
+    const payload =
+      snapshotState && typeof snapshotState === 'object'
+        ? snapshotState
+        : await gsmOperationalRequest(gsmStateEndpoint());
+
+    const items = gsmNormalizeStateSnapshot(payload);
+    let loaded = 0;
+
+    Object.entries(items).forEach(([key, value]) => {
+      if (!gsmStateEligibleKey(key)) return;
+      try {
+        window.localStorage.setItem(
+          key,
+          typeof value === 'string' ? value : JSON.stringify(value)
+        );
+        loaded += 1;
+      } catch {
+        // L'application peut continuer sans cache navigateur.
+      }
+    });
+
+    return {
+      loaded,
+      source: snapshotState ? 'snapshot' : 'api',
+    };
+  } catch (error) {
+    if (gsmDataMode() === 'production') {
+      console.error(
+        '[GSM DATA] Impossible de charger les états persistants en production :',
+        error
+      );
+    } else {
+      console.warn(
+        '[GSM DATA] États distants indisponibles; utilisation du cache local.',
+        error
+      );
+    }
+    return {
+      loaded: 0,
+      source: 'local',
+      error: error?.message || 'Hydratation impossible',
+    };
+  }
+};
+
+const gsmPersistentStateSyncInfo = (key) =>
+  GSM_STATE_SYNC_STATUS.get(String(key)) || {
+    status: gsmDataMode() === 'demo' ? 'demo' : 'unknown',
+    at: null,
+    error: null,
+  };
+
+/* ---------------------- SOURCE DE DONNÉES DE MARCHÉ ----------------------
+ *
+ * Les données métier et les données de marché restent volontairement séparées.
+ * Un futur backend marché peut être branché sans modifier l'API opérationnelle.
+ */
+const GSM_MARKET_API =
+  import.meta?.env?.VITE_GSM_MARKET_API_URL ||
+  (typeof process !== 'undefined'
+    ? process?.env?.NEXT_PUBLIC_GSM_MARKET_API_URL
+    : null) ||
+  '';
+
+const GSM_MARKET_DATA_MODE = String(
+  import.meta?.env?.VITE_GSM_MARKET_DATA_MODE ||
+    (typeof process !== 'undefined'
+      ? process?.env?.NEXT_PUBLIC_GSM_MARKET_DATA_MODE
+      : null) ||
+    'demo'
+)
+  .trim()
+  .toLowerCase();
+
+const gsmMarketDataMode = () =>
+  ['demo', 'auto', 'production'].includes(GSM_MARKET_DATA_MODE)
+    ? GSM_MARKET_DATA_MODE
+    : 'demo';
+
+const gsmMarketRequest = async (path, options = {}) => {
+  if (!GSM_MARKET_API) {
+    throw new Error('VITE_GSM_MARKET_API_URL non configurée');
+  }
+
+  const url = `${GSM_MARKET_API.replace(/\/$/, '')}/${
+    String(path || '').replace(/^\//, '')
+  }`;
+  const response = await fetch(url, {
+    method: options.method || 'GET',
+    headers: {
+      Accept: 'application/json',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    cache: 'no-store',
+  });
+
+  const raw = await response.text();
+  let payload = null;
+  try {
+    payload = raw ? JSON.parse(raw) : null;
+  } catch {
+    payload = raw;
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      payload?.detail ||
+        (typeof payload === 'string' ? payload : null) ||
+        `Erreur marché HTTP ${response.status}`
+    );
+  }
+
+  return payload;
+};
+
+/* ---------------- REPORTING PORTEFEUILLE : DEMO / AUTO / PRODUCTION ----------------
+ *
+ * VITE_GSM_REPORT_DATA_MODE :
+ * - "demo"       : n'interroge pas l'API de reporting, valeurs générées uniquement.
+ * - "auto"       : données API prioritaires ; simulation seulement si l'API est
+ *                  absente / indisponible. C'est le mode conseillé pour la maquette.
+ * - "production" : données API uniquement ; aucune valeur fictive ne remplace une
+ *                  donnée manquante.
+ *
+ * VITE_GSM_REPORTING_PATH :
+ * endpoint du backend. Par défaut :
+ * /api/v1/portfolio-reporting/analysis/
+ *
+ * Contrat de réponse recommandé (les alias usuels sont aussi normalisés ci-dessous) :
+ * {
+ *   "client_id": "c1",
+ *   "movements": [
+ *     {
+ *       "id": "MVT-1",
+ *       "type": "deposit|withdrawal",
+ *       "date": "2026-10-12",
+ *       "amount": 15000000,
+ *       "currency": "XOF",
+ *       "label": "Virement client",
+ *       "investment_95_date": "2026-10-18"
+ *     }
+ *   ],
+ *   "trades": [
+ *     {
+ *       "id": "TRD-1",
+ *       "side": "buy|sell",
+ *       "instrument": "SONATEL",
+ *       "date": "2026-10-15",
+ *       "quantity": 500,
+ *       "price": 14200,
+ *       "currency": "XOF",
+ *       "gross_amount": 7100000,
+ *       "total_fees": 42500,
+ *       "net_amount": 7142500
+ *     }
+ *   ],
+ *   "fees": [
+ *     {
+ *       "id": "FEE-1",
+ *       "type": "management|custody|administration|other",
+ *       "date": "2026-12-01",
+ *       "amount": 125000,
+ *       "currency": "XOF",
+ *       "label": "Frais de gestion"
+ *     }
+ *   ],
+ *   "future_income": [
+ *     {
+ *       "id": "INC-1",
+ *       "type": "dividend|coupon",
+ *       "instrument": "SONATEL",
+ *       "payment_date": "2027-06-15",
+ *       "amount": 850000,
+ *       "currency": "XOF"
+ *     }
+ *   ],
+ *   "payment_delays": [
+ *     {
+ *       "id": "DLY-1",
+ *       "type": "interest|coupon|principal",
+ *       "instrument": "Obligation Trésor CI 6.5% 2029",
+ *       "due_date": "2026-11-15",
+ *       "amount_due": 1250000,
+ *       "amount_paid": 0,
+ *       "currency": "XOF",
+ *       "status": "late"
+ *     }
+ *   ]
+ * }
+ */
+const GSM_REPORT_DATA_MODE =
+  String(
+    import.meta?.env?.VITE_GSM_REPORT_DATA_MODE ||
+      (typeof process !== 'undefined'
+        ? process?.env?.NEXT_PUBLIC_GSM_REPORT_DATA_MODE
+        : null) ||
+      GSM_DATA_MODE ||
+      'auto'
+  )
+    .trim()
+    .toLowerCase();
+
+const GSM_REPORTING_PATH =
+  import.meta?.env?.VITE_GSM_REPORTING_PATH ||
+  (typeof process !== 'undefined'
+    ? process?.env?.NEXT_PUBLIC_GSM_REPORTING_PATH
+    : null) ||
+  '/api/v1/portfolio-reporting/analysis/';
+
+const gsmReportMode = () =>
+  ['demo', 'auto', 'production'].includes(GSM_REPORT_DATA_MODE)
+    ? GSM_REPORT_DATA_MODE
+    : 'auto';
+
+const gsmReportIsoDate = (value) => {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(date.getDate()).padStart(2, '0')}`;
+};
+
+const gsmReportParseDate = (value) => {
+  if (value instanceof Date) return new Date(value);
+  if (!value) return null;
+
+  const raw = String(value).trim();
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(raw)) {
+    const [day, month, year] = raw.split('/').map(Number);
+    return new Date(year, month - 1, day, 12, 0, 0, 0);
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
+    const [year, month, day] = raw.slice(0, 10).split('-').map(Number);
+    return new Date(year, month - 1, day, 12, 0, 0, 0);
+  }
+
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
+const gsmReportFormatFrDate = (value) => {
+  const date = gsmReportParseDate(value);
+  if (!date) return '';
+  return `${String(date.getDate()).padStart(2, '0')}/${String(
+    date.getMonth() + 1
+  ).padStart(2, '0')}/${date.getFullYear()}`;
+};
+
+const gsmReportArray = (...candidates) => {
+  const found = candidates.find((candidate) => Array.isArray(candidate));
+  return found || [];
+};
+
+const gsmReportNumber = (...candidates) => {
+  for (const candidate of candidates) {
+    if (candidate === null || candidate === undefined || candidate === '') continue;
+    const numeric =
+      typeof candidate === 'string'
+        ? Number(candidate.replace(/\s/g, '').replace(',', '.'))
+        : Number(candidate);
+    if (Number.isFinite(numeric)) return numeric;
+  }
+  return 0;
+};
+
+const gsmReportNormalizeMovementType = (value) => {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (
+    ['deposit', 'depot', 'dépôt', 'credit', 'cash_in', 'inflow', 'versement'].includes(
+      normalized
+    )
+  ) {
+    return 'Dépôt';
+  }
+  if (
+    [
+      'withdrawal',
+      'retrait',
+      'debit',
+      'cash_out',
+      'outflow',
+      'rachat',
+      'redemption',
+    ].includes(normalized)
+  ) {
+    return 'Retrait';
+  }
+  return null;
+};
+
+const gsmReportNormalizeTradeSide = (value) => {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (['buy', 'achat', 'demander', 'subscription'].includes(normalized)) {
+    return 'Achat';
+  }
+  if (['sell', 'vente', 'offrir', 'redemption'].includes(normalized)) {
+    return 'Vente';
+  }
+  return String(value || '');
+};
+
+const normalizeGsmPortfolioReportingPayload = (payload, client) => {
+  const root = payload?.data || payload?.result || payload || {};
+
+  const rawMovements = gsmReportArray(
+    root.movements,
+    root.cash_movements,
+    root.cashMovements,
+    root.flows,
+    root.flux,
+    root.cash_flows
+  );
+
+  const movements = rawMovements
+    .map((item, index) => {
+      const type = gsmReportNormalizeMovementType(
+        item.type ?? item.movement_type ?? item.nature ?? item.sens
+      );
+      const date = gsmReportParseDate(
+        item.date ?? item.operation_date ?? item.value_date ?? item.date_operation
+      );
+      if (!type || !date) return null;
+
+      const investment95Date = gsmReportParseDate(
+        item.investment_95_date ??
+          item.invested_95_date ??
+          item.date_investissement_95 ??
+          item.date95
+      );
+
+      const counterfactual = item.counterfactual ?? item.scenario_without_withdrawal;
+
+      return {
+        id: String(item.id ?? item.reference ?? `API-MVT-${index + 1}`),
+        type,
+        date,
+        montant: gsmReportNumber(item.amount, item.montant, item.value),
+        devise: item.currency ?? item.devise ?? client.devise,
+        libelle:
+          item.label ??
+          item.libelle ??
+          item.description ??
+          (type === 'Dépôt' ? 'Dépôt client' : 'Retrait client'),
+        source: item.source ?? 'API opérationnelle',
+        simule: false,
+        investment95Date,
+        investment95Status:
+          item.investment_95_status ?? item.statut_investissement_95 ?? null,
+        scenarioSansRetraitApi:
+          counterfactual && typeof counterfactual === 'object'
+            ? {
+                encoursHypothetique: gsmReportNumber(
+                  counterfactual.ending_value,
+                  counterfactual.encours_hypothetique,
+                  counterfactual.portfolio_value_without_withdrawal
+                ),
+                ecartEncours: gsmReportNumber(
+                  counterfactual.delta,
+                  counterfactual.ecart_encours,
+                  counterfactual.impact
+                ),
+                rendementManque: gsmReportNumber(
+                  counterfactual.missed_return,
+                  counterfactual.rendement_manque
+                ),
+                fraisVente: gsmReportNumber(
+                  counterfactual.avoided_fees,
+                  counterfactual.frais_vente_evites
+                ),
+                opportuniteManquee: gsmReportNumber(
+                  counterfactual.missed_opportunity,
+                  counterfactual.opportunite_manquee,
+                  counterfactual.missed_gain_loss
+                ),
+                positions: gsmReportArray(
+                  counterfactual.positions,
+                  counterfactual.sold_positions,
+                  counterfactual.positions_vendues
+                ),
+              }
+            : null,
+      };
+    })
+    .filter(Boolean);
+
+  const rawTrades = gsmReportArray(
+    root.trades,
+    root.executions,
+    root.transactions,
+    root.trade_executions,
+    root.avis_operes,
+    root.avis
+  );
+
+  const trades = rawTrades
+    .map((item, index) => {
+      const date = gsmReportParseDate(
+        item.date ?? item.trade_date ?? item.execution_date ?? item.date_operation
+      );
+      if (!date) return null;
+
+      const quantity = gsmReportNumber(item.quantity, item.qte, item.qty);
+      const price = gsmReportNumber(item.price, item.prix, item.execution_price);
+      const grossAmount = gsmReportNumber(
+        item.gross_amount,
+        item.montant_brut,
+        item.amount,
+        quantity * price
+      );
+      const componentFees =
+        gsmReportNumber(item.broker_fee, item.commission_sgi, item.com_sgi) +
+        gsmReportNumber(item.market_fee, item.frais_marche) +
+        gsmReportNumber(item.tax, item.taxe, item.taf) +
+        gsmReportNumber(item.fx_fee, item.frais_change);
+      const totalFees = gsmReportNumber(
+        item.total_fees,
+        item.total_frais,
+        item.fees,
+        componentFees
+      );
+      const side = gsmReportNormalizeTradeSide(
+        item.side ?? item.sens ?? item.trade_side
+      );
+      const netAmount = gsmReportNumber(
+        item.net_amount,
+        item.montant_net,
+        side === 'Vente' ? grossAmount - totalFees : grossAmount + totalFees
+      );
+
+      return {
+        id: String(item.id ?? item.reference ?? `API-TRD-${index + 1}`),
+        client: client.nom,
+        titre:
+          item.instrument ??
+          item.security ??
+          item.titre ??
+          item.symbol ??
+          'Instrument',
+        sens: side,
+        qte: quantity,
+        prix: price,
+        marche: item.market ?? item.marche ?? client.marche,
+        devise: item.currency ?? item.devise ?? client.devise,
+        date: gsmReportFormatFrDate(date),
+        dateOperation: date,
+        simule: false,
+        calcul: {
+          montantBrut: grossAmount,
+          totalFrais: totalFees,
+          comSgi: gsmReportNumber(
+            item.broker_fee,
+            item.commission_sgi,
+            item.com_sgi
+          ),
+          irvm: gsmReportNumber(item.withholding_tax, item.irvm),
+          taf: gsmReportNumber(item.tax, item.taxe, item.taf),
+          fraisChange: gsmReportNumber(item.fx_fee, item.frais_change),
+          montantDebite: side === 'Achat' ? netAmount : 0,
+          montantCredite: side === 'Vente' ? netAmount : 0,
+        },
+      };
+    })
+    .filter(Boolean);
+
+  const rawFees = gsmReportArray(
+    root.fees,
+    root.charges,
+    root.management_fees,
+    root.costs,
+    root.frais
+  );
+
+  const fees = rawFees
+    .map((item, index) => {
+      const date = gsmReportParseDate(
+        item.date ?? item.charge_date ?? item.operation_date ?? item.date_operation
+      );
+      return {
+        id: String(item.id ?? item.reference ?? `API-FEE-${index + 1}`),
+        type: String(item.type ?? item.fee_type ?? item.nature ?? 'other').toLowerCase(),
+        date,
+        amount: gsmReportNumber(item.amount, item.montant, item.value),
+        currency: item.currency ?? item.devise ?? client.devise,
+        label: item.label ?? item.libelle ?? item.description ?? 'Frais',
+        simule: false,
+      };
+    })
+    .filter((item) => item.amount >= 0);
+
+  const rawPaymentDelays = gsmReportArray(
+    root.payment_delays,
+    root.paymentDelays,
+    root.late_payments,
+    root.latePayments,
+    root.arrears,
+    root.retards_paiement,
+    root.retards
+  );
+
+  const paymentDelays = rawPaymentDelays
+    .map((item, index) => {
+      const dueDate = gsmReportParseDate(
+        item.due_date ??
+          item.echeance ??
+          item.date_echeance ??
+          item.payment_due_date ??
+          item.date
+      );
+      if (!dueDate) return null;
+
+      const rawType = String(
+        item.type ??
+          item.payment_type ??
+          item.nature ??
+          item.category ??
+          ''
+      ).trim().toLowerCase();
+
+      let type = 'Intérêt';
+      if (rawType.includes('coupon')) {
+        type = 'Coupon';
+      } else if (
+        rawType.includes('principal') ||
+        rawType.includes('amort') ||
+        rawType.includes('capital')
+      ) {
+        type = 'Amortissement';
+      } else if (
+        rawType.includes('interest') ||
+        rawType.includes('intérêt') ||
+        rawType.includes('interet')
+      ) {
+        type = 'Intérêt';
+      }
+
+      const amountDue = gsmReportNumber(
+        item.amount_due,
+        item.montant_du,
+        item.amount,
+        item.montant
+      );
+      const amountPaid = gsmReportNumber(
+        item.amount_paid,
+        item.montant_paye,
+        item.paid_amount
+      );
+      const outstanding = Math.max(
+        0,
+        gsmReportNumber(
+          item.outstanding_amount,
+          item.montant_restant,
+          amountDue - amountPaid
+        )
+      );
+
+      const paymentDate = gsmReportParseDate(
+        item.payment_date ??
+          item.date_paiement ??
+          item.settlement_date
+      );
+
+      return {
+        id: String(item.id ?? item.reference ?? `API-DLY-${index + 1}`),
+        type,
+        titre:
+          item.instrument ??
+          item.security ??
+          item.titre ??
+          item.symbol ??
+          'Instrument',
+        dateEcheance: dueDate,
+        echeance: gsmReportFormatFrDate(dueDate),
+        datePaiement: paymentDate,
+        montantDu: amountDue,
+        montantPaye: amountPaid,
+        montantRetard: outstanding,
+        devise: item.currency ?? item.devise ?? client.devise,
+        statut: item.status ?? item.statut ?? 'late',
+        simule: false,
+      };
+    })
+    .filter(Boolean);
+
+  const rawFutureIncome = gsmReportArray(
+    root.future_income,
+    root.futureIncome,
+    root.income_schedule,
+    root.incomeSchedule,
+    root.upcoming_income,
+    root.upcoming_cashflows,
+    root.echeancier_revenus
+  );
+
+  const futureIncome = rawFutureIncome
+    .map((item, index) => {
+      const dateFlux = gsmReportParseDate(
+        item.payment_date ??
+          item.date ??
+          item.echeance ??
+          item.paymentDate ??
+          item.ex_date
+      );
+      if (!dateFlux) return null;
+      const rawType = String(item.type ?? item.income_type ?? item.nature ?? '').toLowerCase();
+      const type =
+        rawType.includes('coupon') || rawType.includes('interest')
+          ? 'Coupon'
+          : rawType.includes('div')
+          ? 'Dividende'
+          : item.type ?? 'Revenu';
+
+      return {
+        id: String(item.id ?? item.reference ?? `API-INC-${index + 1}`),
+        titre:
+          item.instrument ??
+          item.security ??
+          item.titre ??
+          item.symbol ??
+          'Instrument',
+        type,
+        dateFlux,
+        echeance: gsmReportFormatFrDate(dateFlux),
+        montantClient: gsmReportNumber(item.amount, item.montant, item.value),
+        devise: item.currency ?? item.devise ?? client.devise,
+        simule: false,
+      };
+    })
+    .filter(Boolean);
+
+  return {
+    movements,
+    trades,
+    fees,
+    futureIncome,
+    paymentDelays,
+    asOf:
+      gsmReportParseDate(root.as_of ?? root.asOf ?? root.generated_at) || new Date(),
+    source: root.source ?? 'API opérationnelle GSM',
+    raw: root,
+  };
+};
+
+const loadGsmPortfolioReportingData = async ({
+  client,
+  startDate,
+  endDate,
+  futureEndDate,
+}) => {
+  const params = new URLSearchParams();
+  params.set('client_id', String(client?.id || ''));
+  if (client?.numeroCompte || client?.compte) {
+    params.set('account_id', String(client.numeroCompte || client.compte));
+  }
+  params.set('start_date', gsmReportIsoDate(startDate));
+  params.set('end_date', gsmReportIsoDate(endDate));
+  params.set('future_end_date', gsmReportIsoDate(futureEndDate));
+
+  const separator = GSM_REPORTING_PATH.includes('?') ? '&' : '?';
+  const payload = await gsmOperationalRequest(
+    `${GSM_REPORTING_PATH}${separator}${params.toString()}`
+  );
+
+  return normalizeGsmPortfolioReportingPayload(payload, client);
+};
+
 const requestGsmAdminAccess = (code) =>
   gsmOperationalRequest('/api/v1/admin-access/', {
     method: 'POST',
@@ -5554,7 +6417,7 @@ const clientLoadInstitutionType = () => {
 const clientPersistInstitutionType = (type) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_INSTITUTION_TYPE_STORAGE_KEY,
       CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[type] ? type : 'general'
     );
@@ -5586,7 +6449,7 @@ const clientLoadCustomAssetClasses = () => {
 const clientPersistCustomAssetClasses = (classes) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_CUSTOM_ASSET_CLASSES_STORAGE_KEY,
       JSON.stringify(
         Array.from(
@@ -5867,23 +6730,23 @@ const clientPersistImportedPortfolio = (
       (item) => item.portefeuilleId !== portfolio.id
     );
 
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_SGI_IMPORT_PORTFOLIOS_KEY,
       JSON.stringify([...portfolios, portfolio])
     );
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_SGI_IMPORT_FLOWS_KEY,
       JSON.stringify([...previousFlows, ...flows])
     );
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_SGI_IMPORT_MOVEMENTS_KEY,
       JSON.stringify([...previousMovements, ...movements])
     );
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_SGI_IMPORT_ORDERS_KEY,
       JSON.stringify([...previousOrders, ...openOrders])
     );
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_SGI_IMPORT_VALUATIONS_KEY,
       JSON.stringify([...previousValuations, ...valuations])
     );
@@ -7248,7 +8111,7 @@ const clientForecastInputs = (portefeuilles, orders, type, policy, settings) => 
 function useClientForecastSettings(type) {
   const [entry,setEntry]=useState(()=>({type,value:clientLoadForecastSettings(type)}));
   const settings={...(entry.type===type?entry.value:clientLoadForecastSettings(type)),institutionFlows:clientFlowLoad(type)};
-  const update=patch=>{const value={...settings,...patch}; setEntry({type,value});try{window.localStorage.setItem(`gsm-forecast-v1-${type}`,JSON.stringify({...value,institutionFlows:undefined}));}catch{}};
+  const update=patch=>{const value={...settings,...patch}; setEntry({type,value});try{gsmPersistStorageKey(`gsm-forecast-v1-${type}`,JSON.stringify({...value,institutionFlows:undefined}));}catch{}};
   return [settings,update];
 }
 
@@ -7428,7 +8291,7 @@ const clientLoadHorizonPolicy = (
 const clientPersistHorizonPolicy = (policy, type = clientLoadInstitutionType()) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       `${CLIENT_HORIZON_POLICY_STORAGE_KEY}-${type}`,
       JSON.stringify(policy)
     );
@@ -7483,7 +8346,7 @@ const clientLoadAllocationMinimums = () => {
 const clientPersistAllocationMinimums = (minimums) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_ALLOCATION_MINIMUMS_STORAGE_KEY,
       JSON.stringify(minimums)
     );
@@ -7568,7 +8431,7 @@ const clientLoadInvestmentCriteria = () => {
 const clientPersistInvestmentCriteria = (criteria) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_INVESTMENT_CRITERIA_STORAGE_KEY,
       JSON.stringify(criteria)
     );
@@ -7616,7 +8479,7 @@ const clientLoadAllocationLimits = () => {
 const clientPersistAllocationLimits = (limits) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_ALLOCATION_LIMITS_STORAGE_KEY,
       JSON.stringify(limits)
     );
@@ -10730,6 +11593,7 @@ function Accueil({
   const [genClient, setGenClient] = useState(CLIENTS[0].id);
   const [reportPeriod, setReportPeriod] = useState('Trimestre en cours');
   const [allReports, setAllReports] = useState(false);
+  const [bulkReportMessage, setBulkReportMessage] = useState('');
   const [devBourse, setDevBourse] = useState({
     BRVM: 'XOF',
     NGX: 'NGN',
@@ -10770,6 +11634,52 @@ function Accueil({
     (client) => client.pays,
     CLIENTS
   );
+
+  const envoyerRapportsTousClientsDepuisAccueil = () => {
+    if (!CLIENTS.length) {
+      setBulkReportMessage('Aucun client disponible pour le reporting.');
+      return;
+    }
+
+    const confirmation =
+      typeof window === 'undefined' ||
+      window.confirm(
+        `Préparer le rapport « ${reportPeriod} » pour ${CLIENTS.length} client(s) ? Chaque client recevra uniquement son propre rapport.`
+      );
+
+    if (!confirmation) return;
+
+    const lot = {
+      id: `RPT-BULK-${Date.now()}`,
+      periode: reportPeriod,
+      dateEnvoi: new Date().toISOString(),
+      nombreClients: CLIENTS.length,
+      statut: 'Envoi simulé',
+      rapports: CLIENTS.map((client) => ({
+        clientId: client.id,
+        client: client.nom,
+        compte: client.numeroCompte || client.compte || client.id,
+        periode: reportPeriod,
+        statut: 'Préparé',
+      })),
+    };
+
+    try {
+      const key = 'opcvm-gsm-rapports-clients-envoi-global-v1';
+      const precedent = JSON.parse(window.localStorage.getItem(key) || '[]');
+      gsmPersistStorageKey(
+        key,
+        JSON.stringify([lot, ...(Array.isArray(precedent) ? precedent : [])].slice(0, 30))
+      );
+    } catch {
+      // La démonstration reste utilisable même sans stockage local.
+    }
+
+    setAllReports(true);
+    setBulkReportMessage(
+      `${CLIENTS.length} rapport(s) individualisé(s) préparé(s) pour « ${reportPeriod} ». Envoi simulé : le service e-mail/API reste à connecter.`
+    );
+  };
 
   const dims = {
     'Profil de risque': riskProfileMixAccueil,
@@ -12030,10 +12940,33 @@ function Accueil({
             <option>Année en cours</option>
             <option>Personnalisée</option>
           </select>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Btn onClick={() => openClient(genClient, true, reportPeriod)}>
               Générer le rapport
             </Btn>
+            <Btn
+              tone="gold"
+              onClick={envoyerRapportsTousClientsDepuisAccueil}
+            >
+              Envoyer à tous les clients
+            </Btn>
+          </div>
+
+          <div
+            className="mt-3 rounded-xl p-3 text-[10px]"
+            style={{
+              background: allReports ? '#EAF7F2' : '#F7F8FB',
+              color: allReports ? C.teal : C.sub,
+            }}
+          >
+            {bulkReportMessage || (
+              <>
+                <b style={{ color: C.ink }}>Envoi groupé :</b>{' '}
+                un rapport distinct est préparé pour chaque client afin de préserver
+                la confidentialité des autres portefeuilles. Dans cette maquette,
+                l'envoi est simulé tant qu'aucun service e-mail/API n'est connecté.
+              </>
+            )}
           </div>
         </Card>
       </div>
@@ -13133,7 +14066,7 @@ function PortfolioStateCompactTd({
   );
 }
 
-function Portefeuilles({ go, openClient, initialFilter, adminRequestId }) {
+function Portefeuilles({ go, openClient, initialFilter, adminRequestId, groupedDrafts = [] }) {
   const [q, setQ] = useState('');
   const [vuePortefeuillesMode, setVuePortefeuillesMode] =
     useState('liste');
@@ -13643,6 +14576,8 @@ function Portefeuilles({ go, openClient, initialFilter, adminRequestId }) {
                     <Th>Client</Th>
                     <Th>Marché</Th>
                     <Th>Encours</Th>
+                    <Th>Compte espèces</Th>
+                    <Th>Liquidité réservée</Th>
                     <Th>Perf. période</Th>
                     <Th>Écart alloc.</Th>
                     <Th>Risque</Th>
@@ -13663,6 +14598,8 @@ function Portefeuilles({ go, openClient, initialFilter, adminRequestId }) {
                         )
                       )
                     );
+                    const impactOrdresGroupes =
+                      gsmGroupedLiquidityImpactForPortfolio(c, groupedDrafts);
 
                     return (
                       <tr
@@ -13693,6 +14630,48 @@ function Portefeuilles({ go, openClient, initialFilter, adminRequestId }) {
                         </Td>
                         <Td mono>
                           {fmt(c.encours)} {c.devise}
+                        </Td>
+                        <Td>
+                          <div className="text-xs font-bold" style={{ ...F_MONO, color: C.teal }}>
+                            {impactOrdresGroupes.compteEspecesDisponible == null
+                              ? 'Non documenté'
+                              : `${fmt(Math.round(impactOrdresGroupes.compteEspecesDisponible))} ${c.devise}`}
+                          </div>
+                          {(impactOrdresGroupes.achatsExecutes > 0 ||
+                            impactOrdresGroupes.ventesExecutees > 0) && (
+                            <div className="text-[8px] mt-0.5" style={{ color: C.sub }}>
+                              <span style={{ color: C.coral }}>
+                                -{fmt(Math.round(impactOrdresGroupes.achatsExecutes))}
+                              </span>
+                              {' / '}
+                              <span style={{ color: C.teal }}>
+                                +{fmt(Math.round(impactOrdresGroupes.ventesExecutees))}
+                              </span>{' '}
+                              {c.devise} exécutés
+                            </div>
+                          )}
+                        </Td>
+                        <Td>
+                          {impactOrdresGroupes.concerne ? (
+                            <div
+                              className="rounded-lg px-2 py-1.5"
+                              style={{ background: '#FFF8E9' }}
+                              title="Liquidité encore immobilisée par les ordres groupés d'achat non totalement exécutés"
+                            >
+                              <div className="text-[10px] font-bold" style={{ ...F_MONO, color: C.gold }}>
+                                {fmt(Math.round(impactOrdresGroupes.enCoursInvestissement))} {c.devise}
+                              </div>
+                              <div className="text-[8px] mt-0.5" style={{ color: C.sub }}>
+                                Actions {fmt(Math.round(impactOrdresGroupes.pourInvestissementActions))}
+                                {' · '}Oblig. {fmt(Math.round(impactOrdresGroupes.pourInvestissementObligations))}
+                                {impactOrdresGroupes.titresReservesVente > 0
+                                  ? ` · ${fmt(impactOrdresGroupes.titresReservesVente)} titre(s) vente réservés`
+                                  : ''}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-[10px]" style={{ color: C.sub }}>0 {c.devise}</span>
+                          )}
                         </Td>
                         <Td>
                           <Pct v={c.perf} />
@@ -15753,17 +16732,947 @@ const buildSituationDepuisOuverture = (client) => {
   };
 };
 
-function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
+function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedDrafts = [] }) {
   const [detailFluxOuvert, setDetailFluxOuvert] = useState(false);
   const [reportPeriod, setReportPeriod] = useState(
     reportOpen?.period || 'Trimestre en cours'
   );
+  const [reportingApiState, setReportingApiState] = useState({
+    status: gsmReportMode() === 'demo' ? 'demo' : 'idle',
+    data: null,
+    error: null,
+  });
 
   useEffect(() => {
     setReportPeriod(reportOpen?.period || 'Trimestre en cours');
   }, [client.id, reportOpen?.period]);
   const situationDepuisOuverture = buildSituationDepuisOuverture(client);
   const plusValuePositive = situationDepuisOuverture.plusMoinsValue >= 0;
+  const performancePeriode = Number(client.perf || 0);
+  const rentabilitePeriode = Number(client.rentabilite || 0);
+  const facteurPerformancePeriode = Math.max(0.01, 1 + performancePeriode / 100);
+  const encoursDebutPeriode = Number(client.encours || 0) / facteurPerformancePeriode;
+  const variationValeurPeriode = Number(client.encours || 0) - encoursDebutPeriode;
+  const performancePeriodePositive = performancePeriode >= 0;
+
+  const plageRapport = (() => {
+    const fin = new Date();
+    fin.setHours(23, 59, 59, 999);
+    const debut = new Date(fin);
+
+    if (reportPeriod === 'Année en cours') {
+      debut.setMonth(0, 1);
+      debut.setHours(0, 0, 0, 0);
+    } else if (reportPeriod === 'Trimestre en cours') {
+      const premierMoisTrimestre = Math.floor(fin.getMonth() / 3) * 3;
+      debut.setMonth(premierMoisTrimestre, 1);
+      debut.setHours(0, 0, 0, 0);
+    } else {
+      // La maquette ne possède pas encore de sélecteur début/fin personnalisé.
+      // On conserve donc une fenêtre glissante de 90 jours pour cette option.
+      debut.setTime(fin.getTime() - 89 * 86_400_000);
+      debut.setHours(0, 0, 0, 0);
+    }
+
+    return { debut, fin };
+  })();
+
+  const finReporting12Mois = new Date(plageRapport.fin);
+  finReporting12Mois.setDate(finReporting12Mois.getDate() + 1);
+  finReporting12Mois.setFullYear(finReporting12Mois.getFullYear() + 1);
+
+  useEffect(() => {
+    const mode = gsmReportMode();
+
+    if (mode === 'demo') {
+      setReportingApiState({
+        status: 'demo',
+        data: null,
+        error: null,
+      });
+      return undefined;
+    }
+
+    let actif = true;
+    const controller = new AbortController();
+
+    setReportingApiState((current) => ({
+      status: 'loading',
+      data: current.data,
+      error: null,
+    }));
+
+    loadGsmPortfolioReportingData({
+      client,
+      startDate: plageRapport.debut,
+      endDate: plageRapport.fin,
+      futureEndDate: finReporting12Mois,
+    })
+      .then((data) => {
+        if (!actif) return;
+        setReportingApiState({
+          status: 'success',
+          data,
+          error: null,
+        });
+      })
+      .catch((error) => {
+        if (!actif) return;
+        setReportingApiState({
+          status: 'error',
+          data: null,
+          error: error?.message || 'API de reporting indisponible',
+        });
+      });
+
+    return () => {
+      actif = false;
+      controller.abort();
+    };
+  }, [
+    client.id,
+    client.numeroCompte,
+    client.compte,
+    reportPeriod,
+    plageRapport.debut.getTime(),
+    plageRapport.fin.getTime(),
+  ]);
+
+  const reportingMode = gsmReportMode();
+  const reportingApiDisponible =
+    reportingApiState.status === 'success' && Boolean(reportingApiState.data);
+  const reportingProductionStrict = reportingMode === 'production';
+  const reportingSimulationAutorisee = !reportingProductionStrict;
+
+  const fluxPeriodeLocaux = situationDepuisOuverture.flux
+    .filter((flux) => flux.date >= plageRapport.debut && flux.date <= plageRapport.fin)
+    .sort((a, b) => b.date - a.date);
+
+  /*
+   * Données de démonstration :
+   * si aucun mouvement réel n'est disponible sur la période, on crée un jeu
+   * déterministe propre au client pour donner vie au rapport. Dès qu'un flux
+   * réel existe, ces valeurs simulées disparaissent automatiquement.
+   */
+  const construireFluxDemoPeriode = () => {
+    const seed = liquidityHistorySeed(
+      `${client.id}-${client.nom}-${reportPeriod}-flux-demo`
+    );
+    const encours = Math.max(1, Number(client.encours || 0));
+
+    const dateDansPeriode = (ratio) => {
+      const debutMs = plageRapport.debut.getTime();
+      const finMs = plageRapport.fin.getTime();
+      const date = new Date(debutMs + (finMs - debutMs) * ratio);
+      date.setHours(12, 0, 0, 0);
+      return date;
+    };
+
+    const montantDepot1 = Math.round(
+      encours * (0.045 + (seed % 5) * 0.006)
+    );
+    const montantDepot2 = Math.round(
+      encours * (0.022 + (seed % 4) * 0.004)
+    );
+    const montantRetrait = Math.round(
+      encours * (0.018 + (seed % 3) * 0.004)
+    );
+
+    return [
+      {
+        id: `DEMO-${client.id}-DEP-1`,
+        type: 'Dépôt',
+        date: dateDansPeriode(0.18),
+        montant: montantDepot1,
+        devise: client.devise,
+        libelle: 'Dépôt complémentaire client',
+        source: 'Simulation maquette',
+        simule: true,
+      },
+      {
+        id: `DEMO-${client.id}-RET-1`,
+        type: 'Retrait',
+        date: dateDansPeriode(0.54),
+        montant: montantRetrait,
+        devise: client.devise,
+        libelle: 'Retrait partiel après cession d’actifs',
+        source: 'Simulation maquette',
+        simule: true,
+      },
+      {
+        id: `DEMO-${client.id}-DEP-2`,
+        type: 'Dépôt',
+        date: dateDansPeriode(0.73),
+        montant: montantDepot2,
+        devise: client.devise,
+        libelle: 'Versement complémentaire',
+        source: 'Simulation maquette',
+        simule: true,
+      },
+    ].sort((a, b) => b.date - a.date);
+  };
+
+  const fluxPeriodeApi = reportingApiDisponible
+    ? reportingApiState.data.movements.filter(
+        (flux) => flux.date >= plageRapport.debut && flux.date <= plageRapport.fin
+      )
+    : [];
+
+  const fluxPeriode = reportingApiDisponible
+    ? fluxPeriodeApi
+    : reportingSimulationAutorisee
+    ? fluxPeriodeLocaux.length > 0
+      ? fluxPeriodeLocaux
+      : construireFluxDemoPeriode()
+    : [];
+
+  const fluxPeriodeSimules =
+    !reportingApiDisponible && reportingSimulationAutorisee;
+
+  const depotsPeriode = fluxPeriode
+    .filter((flux) => flux.type === 'Dépôt')
+    .reduce((total, flux) => total + Number(flux.montant || 0), 0);
+  const retraitsPeriode = fluxPeriode
+    .filter((flux) => flux.type === 'Retrait')
+    .reduce((total, flux) => total + Number(flux.montant || 0), 0);
+  const fluxNetPeriode = depotsPeriode - retraitsPeriode;
+
+  // Les dépôts et retraits modifient l'encours mais doivent être neutralisés
+  // dans le calcul de performance : ils ne créent ni gain ni perte de marché.
+  const impactFluxSurEncoursPct =
+    encoursDebutPeriode > 0 ? (fluxNetPeriode / encoursDebutPeriode) * 100 : 0;
+
+  const ajouterJoursOuvres = (dateInitiale, nombreJours) => {
+    const date = new Date(dateInitiale);
+    let restants = Math.max(0, Math.round(nombreJours || 0));
+    while (restants > 0) {
+      date.setDate(date.getDate() + 1);
+      if (date.getDay() !== 0 && date.getDay() !== 6) restants -= 1;
+    }
+    return date;
+  };
+
+  const avisClientChronologiques = reportingApiDisponible
+    ? reportingApiState.data.trades
+        .map((avis) => ({
+          ...avis,
+          dateOperation:
+            avis.dateOperation || gsmReportParseDate(avis.date),
+          calcul: avis.calcul || calculerAvis(avis),
+        }))
+        .filter((avis) => avis.dateOperation)
+        .sort((a, b) => a.dateOperation - b.dateOperation)
+    : AVIS.filter((avis) => avis.client === client.nom)
+        .map((avis) => ({
+          ...avis,
+          dateOperation: parseFR(avis.date),
+          calcul: calculerAvis(avis),
+        }))
+        .sort((a, b) => a.dateOperation - b.dateOperation);
+
+  const dateInvestissement95Pourcent = (depot) => {
+    if (depot.investment95Date) {
+      return {
+        date: depot.investment95Date,
+        source: depot.source || 'API opérationnelle',
+        statut: depot.investment95Status || 'Observé',
+        pourcentage: 95,
+      };
+    }
+
+    const cible = Number(depot.montant || 0) * 0.95;
+    let cumulInvesti = 0;
+
+    for (const avis of avisClientChronologiques) {
+      if (
+        avis.sens !== 'Achat' ||
+        avis.dateOperation < depot.date ||
+        avis.dateOperation > plageRapport.fin
+      ) {
+        continue;
+      }
+
+      cumulInvesti += convertCurrency(
+        Number(avis.calcul?.montantBrut || 0),
+        avis.devise || client.devise,
+        client.devise
+      );
+
+      if (cumulInvesti >= cible) {
+        return {
+          date: avis.dateOperation,
+          source: 'Avis d’opéré',
+          statut: 'Observé',
+          pourcentage: 95,
+        };
+      }
+    }
+
+    // Les données de démonstration ne relient pas toujours chaque dépôt à ses
+    // ordres d'investissement. Dans ce cas, afficher une estimation clairement
+    // identifiée plutôt que d'inventer une exécution réelle.
+    const delaiEstime =
+      2 + (liquidityHistorySeed(`${client.id}-${depot.id}-95`) % 6);
+    return {
+      date: ajouterJoursOuvres(depot.date, delaiEstime),
+      source: 'Estimation maquette',
+      statut: 'Estimé',
+      pourcentage: 95,
+    };
+  };
+
+  const scenarioSansRetrait = (retrait) => {
+    const retraitsMontant = Number(retrait.montant || 0);
+
+    /*
+     * Scénario contrefactuel positionnel :
+     * - retrouver les ventes proches du retrait ;
+     * - reconstituer chaque position vendue ;
+     * - comparer le prix de cession au dernier cours disponible ;
+     * - mesurer le gain manqué ou la perte évitée.
+     *
+     * En production, si l'API fournit déjà le scénario, ses valeurs restent prioritaires.
+     */
+    if (retrait.scenarioSansRetraitApi) {
+      const api = retrait.scenarioSansRetraitApi;
+      const opportuniteManquee = Number(api.opportuniteManquee || 0);
+      const encoursHypothetique =
+        Number(api.encoursHypothetique || 0) ||
+        Number(client.encours || 0) +
+          retraitsMontant +
+          Number(api.rendementManque || 0) +
+          opportuniteManquee;
+
+      const ecartEncours =
+        Number(api.ecartEncours || 0) ||
+        encoursHypothetique - Number(client.encours || 0);
+
+      return {
+        ventesAssociees: [],
+        positionsImpactees: Array.isArray(api.positions) ? api.positions : [],
+        dernierePosition:
+          Array.isArray(api.positions) && api.positions.length
+            ? api.positions[api.positions.length - 1]
+            : null,
+        produitVentes: retraitsMontant,
+        fraisVente: Number(api.fraisVente || 0),
+        couvertureVentePct: 100,
+        performanceResiduellePct: 0,
+        rendementManque: Number(api.rendementManque || 0),
+        opportuniteManquee,
+        gainManque: Math.max(0, opportuniteManquee),
+        perteEvitee: Math.max(0, -opportuniteManquee),
+        valeurCapitalConserve:
+          retraitsMontant +
+          Number(api.rendementManque || 0) +
+          opportuniteManquee,
+        encoursHypothetique,
+        ecartEncours,
+        source: 'Scénario contrefactuel fourni par l’API',
+      };
+    }
+
+    const ventesAssociees = avisClientChronologiques
+      .filter((avis) => {
+        if (avis.sens !== 'Vente') return false;
+        const ecartJours = Math.abs(
+          (avis.dateOperation.getTime() - retrait.date.getTime()) / 86_400_000
+        );
+        return ecartJours <= 10;
+      })
+      .sort((a, b) => a.dateOperation - b.dateOperation);
+
+    const produitVentes = ventesAssociees.reduce(
+      (total, avis) =>
+        total +
+        convertCurrency(
+          Number(avis.calcul?.montantCredite || 0),
+          avis.devise || client.devise,
+          client.devise
+        ),
+      0
+    );
+
+    const fraisVente = ventesAssociees.reduce(
+      (total, avis) =>
+        total +
+        convertCurrency(
+          Number(avis.calcul?.totalFrais || 0),
+          avis.devise || client.devise,
+          client.devise
+        ),
+      0
+    );
+
+    const positionsImpactees = ventesAssociees.map((avis) => {
+      const quantite = Math.max(0, Number(avis.qte || 0));
+      const prixCession = Math.max(0, Number(avis.prix || 0));
+      const valeurCessionBrute = Math.max(
+        0,
+        Number(avis.calcul?.montantBrut || quantite * prixCession)
+      );
+
+      const instrumentMarche = resolveMarketInstrument(
+        avis.titre,
+        avis.marche || client.marche
+      );
+
+      const dernierCours = Math.max(
+        0,
+        Number(
+          avis.coursFinPeriode ??
+            avis.currentPrice ??
+            avis.lastPrice ??
+            instrumentMarche?.cours ??
+            prixCession
+        )
+      );
+
+      const valeurSiConservee = quantite * dernierCours;
+      const opportuniteLocale = valeurSiConservee - valeurCessionBrute;
+      const opportuniteDeviseClient = convertCurrency(
+        opportuniteLocale,
+        avis.devise || client.devise,
+        client.devise
+      );
+
+      const variationDepuisCessionPct =
+        valeurCessionBrute > 0
+          ? (opportuniteLocale / valeurCessionBrute) * 100
+          : 0;
+
+      return {
+        titre: avis.titre,
+        marche: avis.marche || client.marche,
+        devise: avis.devise || client.devise,
+        dateCession: avis.dateOperation,
+        quantite,
+        prixCession,
+        dernierCours,
+        valeurCession: convertCurrency(
+          valeurCessionBrute,
+          avis.devise || client.devise,
+          client.devise
+        ),
+        valeurSiConservee: convertCurrency(
+          valeurSiConservee,
+          avis.devise || client.devise,
+          client.devise
+        ),
+        opportuniteManquee: opportuniteDeviseClient,
+        variationDepuisCessionPct,
+        natureImpact:
+          opportuniteDeviseClient > 0
+            ? 'Gain manqué'
+            : opportuniteDeviseClient < 0
+            ? 'Perte évitée'
+            : 'Impact nul',
+      };
+    });
+
+    const opportuniteManquee = positionsImpactees.reduce(
+      (total, position) => total + Number(position.opportuniteManquee || 0),
+      0
+    );
+
+    const gainManque = positionsImpactees.reduce(
+      (total, position) =>
+        total + Math.max(0, Number(position.opportuniteManquee || 0)),
+      0
+    );
+
+    const perteEvitee = positionsImpactees.reduce(
+      (total, position) =>
+        total + Math.max(0, -Number(position.opportuniteManquee || 0)),
+      0
+    );
+
+    const dernierePosition =
+      positionsImpactees.length > 0
+        ? positionsImpactees[positionsImpactees.length - 1]
+        : null;
+
+    const dureePeriodeJours = Math.max(
+      1,
+      (plageRapport.fin.getTime() - plageRapport.debut.getTime()) / 86_400_000
+    );
+    const joursRestants = Math.max(
+      0,
+      (plageRapport.fin.getTime() - retrait.date.getTime()) / 86_400_000
+    );
+    const poidsTemps = Math.min(1, joursRestants / dureePeriodeJours);
+    const performanceResiduellePct = performancePeriode * poidsTemps;
+
+    const rendementFallback =
+      positionsImpactees.length === 0
+        ? retraitsMontant * (performanceResiduellePct / 100)
+        : 0;
+
+    const impactMarche =
+      positionsImpactees.length > 0 ? opportuniteManquee : rendementFallback;
+
+    const valeurCapitalConserve = retraitsMontant + impactMarche;
+
+    const encoursHypothetique =
+      Number(client.encours || 0) +
+      retraitsMontant +
+      impactMarche +
+      fraisVente;
+
+    const ecartEncours =
+      encoursHypothetique - Number(client.encours || 0);
+
+    return {
+      ventesAssociees,
+      positionsImpactees,
+      dernierePosition,
+      produitVentes,
+      fraisVente,
+      couvertureVentePct:
+        retraitsMontant > 0
+          ? Math.min(100, (produitVentes / retraitsMontant) * 100)
+          : 0,
+      performanceResiduellePct,
+      rendementManque: rendementFallback,
+      opportuniteManquee,
+      gainManque,
+      perteEvitee,
+      valeurCapitalConserve,
+      encoursHypothetique,
+      ecartEncours,
+      source:
+        positionsImpactees.length > 0
+          ? 'Valorisation des positions vendues depuis leur prix de cession'
+          : 'Simulation sans vente liée documentée',
+    };
+  };
+
+  const fluxPeriodeAnalyse = fluxPeriode.map((flux) =>
+    flux.type === 'Dépôt'
+      ? {
+          ...flux,
+          investissement95: dateInvestissement95Pourcent(flux),
+        }
+      : {
+          ...flux,
+          scenarioSansRetrait: scenarioSansRetrait(flux),
+        }
+  );
+
+  const avisPeriodeLocaux = AVIS.filter((avis) => {
+    if (avis.client !== client.nom) return false;
+    const dateAvis = parseFR(avis.date);
+    return dateAvis >= plageRapport.debut && dateAvis <= plageRapport.fin;
+  }).map((avis) => ({ ...avis, calcul: calculerAvis(avis), simule: true }));
+
+  const construireAvisDemoPeriode = () => {
+    const seed = liquidityHistorySeed(
+      `${client.id}-${client.nom}-${reportPeriod}-avis-demo`
+    );
+    const encours = Math.max(1, Number(client.encours || 0));
+    const dateOperation = (ratio) => {
+      const date = new Date(
+        plageRapport.debut.getTime() +
+          (plageRapport.fin.getTime() - plageRapport.debut.getTime()) * ratio
+      );
+      return `${String(date.getDate()).padStart(2, '0')}/${String(
+        date.getMonth() + 1
+      ).padStart(2, '0')}/${date.getFullYear()}`;
+    };
+
+    const construire = (suffixe, sens, titre, ratio, tauxFrais, montantPct) => {
+      const montantBrut = encours * montantPct;
+      const qte = 100 + (seed % 75);
+      const prix = montantBrut / qte;
+      const totalFrais = montantBrut * tauxFrais;
+      return {
+        id: `DEMO-${client.id}-${suffixe}`,
+        client: client.nom,
+        titre,
+        sens,
+        qte,
+        prix,
+        marche: client.marche,
+        devise: client.devise,
+        date: dateOperation(ratio),
+        simule: true,
+        calcul: {
+          montantBrut,
+          totalFrais,
+          comSgi: totalFrais * 0.72,
+          irvm: 0,
+          taf: totalFrais * 0.18,
+          fraisChange: totalFrais * 0.10,
+          montantDebite: sens === 'Achat' ? montantBrut + totalFrais : 0,
+          montantCredite: sens === 'Vente' ? montantBrut - totalFrais : 0,
+        },
+      };
+    };
+
+    return [
+      construire(
+        'AV-ACHAT',
+        'Achat',
+        client.marche === 'GSE'
+          ? 'GCB BANK'
+          : client.marche === 'NGX'
+          ? 'MTN NIGERIA'
+          : 'SONATEL',
+        0.31,
+        0.0065,
+        0.038
+      ),
+      construire(
+        'AV-VENTE',
+        'Vente',
+        client.marche === 'GSE'
+          ? 'GCB BANK'
+          : client.marche === 'NGX'
+          ? 'ZENITH BANK'
+          : 'ECOBANK CI',
+        0.55,
+        0.0072,
+        0.024
+      ),
+      construire(
+        'AV-ACHAT-2',
+        'Achat',
+        client.marche === 'GSE'
+          ? 'Obligation Corporate GSE 2027'
+          : client.marche === 'NGX'
+          ? 'Obligation Trésor NGN 2028'
+          : 'Obligation Trésor CI 6.5% 2029',
+        0.76,
+        0.0048,
+        0.029
+      ),
+    ];
+  };
+
+  const avisPeriodeApi = reportingApiDisponible
+    ? reportingApiState.data.trades.filter((avis) => {
+        const dateAvis = avis.dateOperation || gsmReportParseDate(avis.date);
+        return (
+          dateAvis &&
+          dateAvis >= plageRapport.debut &&
+          dateAvis <= plageRapport.fin
+        );
+      })
+    : [];
+
+  const avisPeriode = reportingApiDisponible
+    ? avisPeriodeApi
+    : reportingSimulationAutorisee
+    ? avisPeriodeLocaux.length > 0
+      ? avisPeriodeLocaux
+      : construireAvisDemoPeriode()
+    : [];
+
+  const avisPeriodeSimules =
+    !reportingApiDisponible && reportingSimulationAutorisee;
+
+  const fraisTransactionPeriode = avisPeriode.reduce(
+    (total, avis) =>
+      total +
+      convertCurrency(
+        Number(avis.calcul?.totalFrais || 0),
+        avis.devise || client.devise,
+        client.devise
+      ),
+    0
+  );
+
+  /*
+   * En démonstration, un frais de fonctionnement périodique cohérent est
+   * généré pour rendre le bloc lisible. En production, ce montant devra être
+   * remplacé par le barème contractuel et les écritures réellement prélevées.
+   */
+  const tauxFraisFonctionnementDemo =
+    0.00045 +
+    (liquidityHistorySeed(`${client.id}-frais-fonctionnement`) % 4) * 0.0001;
+  const fraisFonctionnementApi = reportingApiDisponible
+    ? reportingApiState.data.fees
+        .filter((fee) => {
+          const type = String(fee.type || '').toLowerCase();
+          const feeDate = fee.date;
+          const estFonctionnement =
+            !type ||
+            [
+              'management',
+              'management_fee',
+              'gestion',
+              'custody',
+              'conservation',
+              'administration',
+              'other',
+              'autre',
+            ].includes(type);
+          return (
+            estFonctionnement &&
+            (!feeDate ||
+              (feeDate >= plageRapport.debut && feeDate <= plageRapport.fin))
+          );
+        })
+        .reduce(
+          (total, fee) =>
+            total +
+            convertCurrency(
+              Number(fee.amount || 0),
+              fee.currency || client.devise,
+              client.devise
+            ),
+          0
+        )
+    : null;
+
+  const fraisFonctionnementPeriode = reportingApiDisponible
+    ? fraisFonctionnementApi
+    : reportingSimulationAutorisee
+    ? Number(client.encours || 0) * tauxFraisFonctionnementDemo
+    : null;
+
+  const debutRevenusFuturs = new Date(plageRapport.fin);
+  debutRevenusFuturs.setDate(debutRevenusFuturs.getDate() + 1);
+  debutRevenusFuturs.setHours(0, 0, 0, 0);
+  const finRevenusFuturs = new Date(debutRevenusFuturs);
+  finRevenusFuturs.setFullYear(finRevenusFuturs.getFullYear() + 1);
+  finRevenusFuturs.setDate(finRevenusFuturs.getDate() - 1);
+  finRevenusFuturs.setHours(23, 59, 59, 999);
+
+  const revenusFuturs12MoisLocaux = UPCOMING_CASHFLOWS.flatMap((flux) => {
+    const dateFlux = parseFR(flux.echeance);
+    const portefeuilles = String(flux.portefeuilles || '')
+      .split(',')
+      .map((nom) => nom.trim())
+      .filter(Boolean);
+
+    if (
+      !portefeuilles.includes(client.nom) ||
+      dateFlux < debutRevenusFuturs ||
+      dateFlux > finRevenusFuturs
+    ) {
+      return [];
+    }
+
+    const montantClient =
+      portefeuilles.length > 0 ? Number(flux.montant || 0) / portefeuilles.length : 0;
+
+    return [{
+      ...flux,
+      dateFlux,
+      montantClient: convertCurrency(
+        montantClient,
+        flux.devise || client.devise,
+        client.devise
+      ),
+      simule: false,
+    }];
+  }).sort((a, b) => a.dateFlux - b.dateFlux);
+
+  const construireRevenusFutursDemo = () => {
+    const seed = liquidityHistorySeed(
+      `${client.id}-${client.nom}-revenus-futurs-demo`
+    );
+    const encours = Math.max(1, Number(client.encours || 0));
+    const instruments =
+      client.marche === 'GSE'
+        ? ['GCB BANK', 'Obligation Corporate GSE 2027', 'MTN GHANA']
+        : client.marche === 'NGX'
+        ? ['MTN NIGERIA', 'Obligation Trésor NGN 2028', 'ZENITH BANK']
+        : ['SONATEL', 'Obligation Trésor CI 6.5% 2029', 'ECOBANK CI'];
+
+    const construireFlux = (index, mois, type, pct) => {
+      const dateFlux = new Date(debutRevenusFuturs);
+      dateFlux.setMonth(dateFlux.getMonth() + mois);
+      dateFlux.setDate(12 + ((seed + index * 7) % 12));
+      if (dateFlux > finRevenusFuturs) {
+        dateFlux.setTime(finRevenusFuturs.getTime() - (20 - index * 3) * 86_400_000);
+      }
+      return {
+        titre: instruments[index % instruments.length],
+        type,
+        dateFlux,
+        echeance: `${String(dateFlux.getDate()).padStart(2, '0')}/${String(
+          dateFlux.getMonth() + 1
+        ).padStart(2, '0')}/${dateFlux.getFullYear()}`,
+        montantClient: Math.round(encours * pct),
+        devise: client.devise,
+        simule: true,
+      };
+    };
+
+    return [
+      construireFlux(0, 2, 'Dividende', 0.0065 + (seed % 3) * 0.0006),
+      construireFlux(1, 5, 'Coupon', 0.0085 + (seed % 4) * 0.0005),
+      construireFlux(2, 9, 'Dividende', 0.0055 + (seed % 2) * 0.0007),
+    ].sort((a, b) => a.dateFlux - b.dateFlux);
+  };
+
+  const revenusFuturs12MoisApi = reportingApiDisponible
+    ? reportingApiState.data.futureIncome
+        .filter(
+          (flux) =>
+            flux.dateFlux >= debutRevenusFuturs &&
+            flux.dateFlux <= finRevenusFuturs
+        )
+        .map((flux) => ({
+          ...flux,
+          montantClient: convertCurrency(
+            Number(flux.montantClient || 0),
+            flux.devise || client.devise,
+            client.devise
+          ),
+          devise: client.devise,
+        }))
+        .sort((a, b) => a.dateFlux - b.dateFlux)
+    : [];
+
+  const revenusFuturs12Mois = reportingApiDisponible
+    ? revenusFuturs12MoisApi
+    : reportingSimulationAutorisee
+    ? revenusFuturs12MoisLocaux.length > 0
+      ? revenusFuturs12MoisLocaux
+      : construireRevenusFutursDemo()
+    : [];
+
+  const revenusFutursSimules =
+    !reportingApiDisponible && reportingSimulationAutorisee;
+
+  const totalRevenusFuturs12Mois = revenusFuturs12Mois.reduce(
+    (total, flux) => total + Number(flux.montantClient || 0),
+    0
+  );
+
+  const construireRetardsPaiementsDemo = () => {
+    const seed = liquidityHistorySeed(
+      `${client.id}-${client.nom}-retards-paiements-demo`
+    );
+    const encours = Math.max(1, Number(client.encours || 0));
+    const instruments =
+      client.marche === 'GSE'
+        ? ['Obligation Corporate GSE 2027', 'GCB BANK', 'MTN GHANA']
+        : client.marche === 'NGX'
+        ? ['Obligation Trésor NGN 2028', 'ZENITH BANK', 'MTN NIGERIA']
+        : ['Obligation Trésor CI 6.5% 2029', 'SONATEL', 'ECOBANK CI'];
+
+    const buildDelay = (index, type, daysBeforeEnd, pct) => {
+      const dateEcheance = new Date(plageRapport.fin);
+      dateEcheance.setDate(
+        dateEcheance.getDate() -
+          Math.max(5, daysBeforeEnd + ((seed + index * 7) % 6))
+      );
+      dateEcheance.setHours(0, 0, 0, 0);
+
+      const montantRetard = Math.round(encours * pct);
+
+      return {
+        id: `SIM-DLY-${client.id}-${index + 1}`,
+        type,
+        titre: instruments[index % instruments.length],
+        dateEcheance,
+        echeance: formatDateFluxClient(dateEcheance),
+        datePaiement: null,
+        montantDu: montantRetard,
+        montantPaye: 0,
+        montantRetard,
+        devise: client.devise,
+        statut: 'En retard',
+        simule: true,
+      };
+    };
+
+    return [
+      buildDelay(0, 'Intérêt', 35, 0.0012 + (seed % 3) * 0.00015),
+      buildDelay(1, 'Coupon', 22, 0.0018 + (seed % 4) * 0.00020),
+      buildDelay(2, 'Amortissement', 11, 0.0032 + (seed % 3) * 0.00030),
+    ].sort((a, b) => a.dateEcheance - b.dateEcheance);
+  };
+
+  const retardsPaiementsApi = reportingApiDisponible
+    ? (reportingApiState.data.paymentDelays || [])
+        .filter((item) => {
+          if (!item.dateEcheance || item.dateEcheance > plageRapport.fin) {
+            return false;
+          }
+
+          const montantRetard = Number(item.montantRetard || 0);
+          const paiementEnRetard =
+            item.datePaiement &&
+            item.datePaiement.getTime() > item.dateEcheance.getTime();
+
+          return montantRetard > 0 || paiementEnRetard;
+        })
+        .map((item) => ({
+          ...item,
+          montantDu: convertCurrency(
+            Number(item.montantDu || 0),
+            item.devise || client.devise,
+            client.devise
+          ),
+          montantPaye: convertCurrency(
+            Number(item.montantPaye || 0),
+            item.devise || client.devise,
+            client.devise
+          ),
+          montantRetard: convertCurrency(
+            Number(item.montantRetard || 0),
+            item.devise || client.devise,
+            client.devise
+          ),
+          devise: client.devise,
+        }))
+        .sort((a, b) => b.dateEcheance - a.dateEcheance)
+    : [];
+
+  const retardsPaiements = reportingApiDisponible
+    ? retardsPaiementsApi
+    : reportingSimulationAutorisee
+    ? construireRetardsPaiementsDemo()
+    : [];
+
+  const retardsPaiementsSimules =
+    !reportingApiDisponible && reportingSimulationAutorisee;
+
+  const dateReferenceRetards = new Date(plageRapport.fin);
+  dateReferenceRetards.setHours(23, 59, 59, 999);
+
+  const retardsPaiementsAnalyse = retardsPaiements
+    .map((item) => {
+      const dateFinRetard =
+        item.datePaiement && item.datePaiement < dateReferenceRetards
+          ? item.datePaiement
+          : dateReferenceRetards;
+
+      const joursRetard = Math.max(
+        0,
+        Math.ceil(
+          (dateFinRetard.getTime() - item.dateEcheance.getTime()) /
+            86_400_000
+        )
+      );
+
+      return { ...item, joursRetard };
+    })
+    .sort((a, b) => b.joursRetard - a.joursRetard);
+
+  const totalRetardParType = (type) =>
+    retardsPaiementsAnalyse
+      .filter((item) => item.type === type)
+      .reduce(
+        (total, item) => total + Number(item.montantRetard || 0),
+        0
+      );
+
+  const totalRetardInterets = totalRetardParType('Intérêt');
+  const totalRetardCoupons = totalRetardParType('Coupon');
+  const totalRetardAmortissements = totalRetardParType('Amortissement');
+  const totalRetardsPaiements =
+    totalRetardInterets +
+    totalRetardCoupons +
+    totalRetardAmortissements;
+
+  const retardsPaiementsApercu = retardsPaiementsAnalyse.slice(0, 3);
+
   const obligationsNonCotees =
     cessionNonListedPositionsForClient(client);
 
@@ -15776,6 +17685,10 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
     devise: client.devise,
   }));
   const besoinsReequilibrage = besoinsReequilibrageClient(client);
+  const impactOrdresGroupes = gsmGroupedLiquidityImpactForPortfolio(
+    client,
+    groupedDrafts
+  );
   const historiqueClassesActifs = buildHistoriqueClassesActifs(client);
   const repartitionEtatsActions = buildRepartitionEtatsInvestissement(
     client,
@@ -15845,6 +17758,216 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
         </div>
       </div>
 
+      {impactOrdresGroupes.concerne && (
+        <Card
+          className="p-4"
+          style={{ borderColor: '#D9E1EF', background: '#FCFDFF' }}
+        >
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <Eyebrow>Simulation des comptes · ordres groupés</Eyebrow>
+              <div className="text-lg font-bold" style={{ color: C.ink }}>
+                Espèces & compte titres
+              </div>
+              <div className="text-[14px] mt-2 max-w-5xl leading-[1.45]" style={{ color: C.sub }}>
+                Les acquisitions exécutées diminuent les espèces et augmentent les
+                positions titres. Les cessions exécutées produisent l'effet inverse.
+                Les reliquats ouverts restent seulement réservés.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Badge tone="gold">
+                {impactOrdresGroupes.ordresOuverts} ordre(s) ouvert(s)
+              </Badge>
+              <Badge tone="teal">
+                {impactOrdresGroupes.ordresExecutes} ordre(s) exécuté(s)
+              </Badge>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-2 mt-3">
+            <div className="rounded-xl p-2.5" style={{ background: '#F7F8FA' }}>
+              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
+                Espèces avant
+              </div>
+              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.ink }}>
+                {impactOrdresGroupes.compteEspecesReference == null
+                  ? 'Non documenté'
+                  : `${fmt(Math.round(impactOrdresGroupes.compteEspecesReference))} ${client.devise}`}
+              </div>
+            </div>
+
+            <div className="rounded-xl p-2.5" style={{ background: '#FFF4F1' }}>
+              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
+                Achats exécutés
+              </div>
+              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.coral }}>
+                -{fmt(Math.round(impactOrdresGroupes.achatsExecutes))} {client.devise}
+              </div>
+            </div>
+
+            <div className="rounded-xl p-2.5" style={{ background: '#EAF8F3' }}>
+              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
+                Ventes exécutées
+              </div>
+              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.teal }}>
+                +{fmt(Math.round(impactOrdresGroupes.ventesExecutees))} {client.devise}
+              </div>
+            </div>
+
+            <div className="rounded-xl p-2.5" style={{ background: '#F4F6FF' }}>
+              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
+                Espèces comptables
+              </div>
+              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.navy }}>
+                {impactOrdresGroupes.compteEspecesApresExecutions == null
+                  ? 'À contrôler'
+                  : `${fmt(Math.round(impactOrdresGroupes.compteEspecesApresExecutions))} ${client.devise}`}
+              </div>
+            </div>
+
+            <div className="rounded-xl p-2.5" style={{ background: '#FFF8E9' }}>
+              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
+                Cash réservé
+              </div>
+              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.gold }}>
+                {fmt(Math.round(impactOrdresGroupes.enCoursInvestissement))} {client.devise}
+              </div>
+            </div>
+
+            <div className="rounded-xl p-2.5" style={{ background: '#EFF8F5' }}>
+              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
+                Espèces disponibles
+              </div>
+              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.teal }}>
+                {impactOrdresGroupes.compteEspecesDisponible == null
+                  ? 'À contrôler'
+                  : `${fmt(Math.round(impactOrdresGroupes.compteEspecesDisponible))} ${client.devise}`}
+              </div>
+            </div>
+          </div>
+
+          <div
+            className="mt-2 rounded-xl border p-3"
+            style={{ borderColor: '#EAD9AD', background: '#FFFCF5' }}
+          >
+            <div className="text-[13px] font-bold" style={{ color: C.ink }}>
+              Liquidité réservée
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3 text-[13px]">
+              <div className="flex justify-between gap-2">
+                <span style={{ color: C.sub }}>En cours d'investissement</span>
+                <b style={{ ...F_MONO, color: C.gold }}>
+                  {fmt(Math.round(impactOrdresGroupes.enCoursInvestissement))} {client.devise}
+                </b>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span style={{ color: C.sub }}>Pour investissement Actions</span>
+                <b style={{ ...F_MONO, color: C.navy }}>
+                  {fmt(Math.round(impactOrdresGroupes.pourInvestissementActions))} {client.devise}
+                </b>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span style={{ color: C.sub }}>Pour investissement Obligations</span>
+                <b style={{ ...F_MONO, color: C.indigo }}>
+                  {fmt(Math.round(impactOrdresGroupes.pourInvestissementObligations))} {client.devise}
+                </b>
+              </div>
+            </div>
+          </div>
+
+          <div
+            className="mt-2 rounded-xl border overflow-hidden"
+            style={{ borderColor: C.line, background: '#fff' }}
+          >
+            <div
+              className="px-3 py-2 flex items-center justify-between gap-3 flex-wrap"
+              style={{ background: '#F7F8FA' }}
+            >
+              <div className="text-[15px] font-bold" style={{ color: C.ink }}>
+                Compte titres
+              </div>
+              <div className="text-[13px]" style={{ color: C.sub }}>
+                Exécuté : +{fmt(impactOrdresGroupes.titresAchetes)} achat(s)
+                {' · '}-{fmt(impactOrdresGroupes.titresVendus)} vente(s)
+                {' · '}Réservé vente : {fmt(impactOrdresGroupes.titresReservesVente)}
+              </div>
+            </div>
+
+            <div className="divide-y" style={{ borderColor: C.line }}>
+              {impactOrdresGroupes.positionsTitres.map((position) => (
+                <div
+                  key={position.key}
+                  className="px-3 py-2.5 grid grid-cols-2 md:grid-cols-6 gap-4 items-center text-[14px]"
+                  style={{ borderColor: C.line }}
+                >
+                  <div className="md:col-span-2 min-w-0">
+                    <div className="font-bold truncate text-[15px]" style={{ color: C.ink }}>
+                      {position.titre}
+                    </div>
+                    <div className="text-[15px]" style={{ color: C.sub }}>
+                      {position.marche} · {position.source}
+                      {position.indicative ? ' · estimation démo' : ''}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Avant</div>
+                    <b style={{ ...F_MONO, color: C.ink }}>
+                      {position.quantiteReference == null ? '—' : fmt(position.quantiteReference)}
+                    </b>
+                  </div>
+
+                  <div>
+                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Exécutions</div>
+                    <b
+                      style={{
+                        ...F_MONO,
+                        color:
+                          position.variationExecutee > 0
+                            ? C.teal
+                            : position.variationExecutee < 0
+                            ? C.coral
+                            : C.sub,
+                      }}
+                    >
+                      {position.variationExecutee >= 0 ? '+' : ''}
+                      {fmt(position.variationExecutee)}
+                    </b>
+                  </div>
+
+                  <div>
+                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Réservé vente</div>
+                    <b style={{ ...F_MONO, color: C.gold }}>
+                      {fmt(position.ventesReserveesQte)}
+                    </b>
+                  </div>
+
+                  <div>
+                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Disponible</div>
+                    <b style={{ ...F_MONO, color: C.navy }}>
+                      {position.quantiteDisponible == null ? '—' : fmt(position.quantiteDisponible)}
+                    </b>
+                  </div>
+                </div>
+              ))}
+
+              {impactOrdresGroupes.positionsTitres.length === 0 && (
+                <div className="px-4 py-5 text-center text-[13px]" style={{ color: C.sub }}>
+                  Aucun mouvement titres simulé sur ce portefeuille.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="text-[13px] mt-3 leading-[1.45]" style={{ color: C.sub }}>
+            <b style={{ color: C.ink }}>Contrôle :</b>{' '}
+            les ordres ouverts affectent uniquement les disponibilités ; les soldes
+            comptables sont modifiés uniquement par les exécutions simulées.
+          </div>
+        </Card>
+      )}
+
       <Card
         className="p-5"
         style={{
@@ -15892,7 +18015,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             style={{ borderColor: C.line, background: '#fff' }}
           >
             <div
-              className="text-[10px] uppercase font-semibold"
+              className="text-[14px] uppercase font-semibold"
               style={{ color: C.sub }}
             >
               Encours actuel
@@ -15910,7 +18033,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             style={{ borderColor: C.line, background: '#fff' }}
           >
             <div
-              className="text-[10px] uppercase font-semibold"
+              className="text-[14px] uppercase font-semibold"
               style={{ color: C.sub }}
             >
               Total investi
@@ -15921,7 +18044,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             >
               {fmt(situationDepuisOuverture.totalDepots)} {client.devise}
             </div>
-            <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            <div className="text-[13px] mt-1" style={{ color: C.sub }}>
               Somme de tous les dépôts
             </div>
           </div>
@@ -15931,7 +18054,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             style={{ borderColor: C.line, background: '#fff' }}
           >
             <div
-              className="text-[10px] uppercase font-semibold"
+              className="text-[14px] uppercase font-semibold"
               style={{ color: C.sub }}
             >
               Retraits cumulés
@@ -15942,7 +18065,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             >
               {fmt(situationDepuisOuverture.totalRetraits)} {client.devise}
             </div>
-            <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            <div className="text-[13px] mt-1" style={{ color: C.sub }}>
               Flux sortis du compte
             </div>
           </div>
@@ -15952,7 +18075,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             style={{ borderColor: C.line, background: '#fff' }}
           >
             <div
-              className="text-[10px] uppercase font-semibold"
+              className="text-[14px] uppercase font-semibold"
               style={{ color: C.sub }}
             >
               Apport net cumulé
@@ -15963,7 +18086,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             >
               {fmt(situationDepuisOuverture.capitalNetVerse)} {client.devise}
             </div>
-            <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+            <div className="text-[13px] mt-1" style={{ color: C.sub }}>
               Dépôts − retraits
             </div>
           </div>
@@ -15976,7 +18099,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             }}
           >
             <div
-              className="text-[10px] uppercase font-semibold"
+              className="text-[14px] uppercase font-semibold"
               style={{ color: plusValuePositive ? C.teal : C.coral }}
             >
               {plusValuePositive ? 'Plus-value' : 'Moins-value'} cumulée
@@ -16015,7 +18138,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
         </div>
 
         <div
-          className="mt-3 p-3 rounded-xl text-[10px]"
+          className="mt-3 p-3 rounded-xl text-[14px]"
           style={{ background: '#F7F8FA', color: C.sub, ...F_BODY }}
         >
           <b style={{ color: C.ink }}>Méthode :</b> plus / moins-value = encours
@@ -16032,7 +18155,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
                 <div className="text-xs font-semibold" style={{ color: C.ink }}>
                   Historique des apports et retraits
                 </div>
-                <div className="text-[10px]" style={{ color: C.sub }}>
+                <div className="text-[13px]" style={{ color: C.sub }}>
                   Flux externes pris en compte depuis l'ouverture du compte.
                 </div>
               </div>
@@ -16096,7 +18219,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             </div>
 
             <div
-              className="text-[10px] mt-2"
+              className="text-[14px] mt-2"
               style={{ color: C.sub, ...F_BODY }}
             >
               Données de démonstration dans cette maquette. En production, cet
@@ -16105,6 +18228,632 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport }) {
             </div>
           </div>
         )}
+      </Card>
+
+      <Card
+        className="p-5"
+        style={{
+          borderColor: performancePeriodePositive ? '#CDE9DF' : '#F1CFCB',
+          background: '#FFFFFF',
+        }}
+      >
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <Eyebrow>Résumé de la performance sur la période</Eyebrow>
+            <div
+              className="text-base font-bold"
+              style={{ ...F_DISPLAY, color: C.ink }}
+            >
+              {reportPeriod} · lecture synthétique du portefeuille
+            </div>
+            <div className="text-xs mt-1" style={{ color: C.sub, ...F_BODY }}>
+              Cette vue isole la performance de la période sélectionnée de la
+              performance cumulée depuis l'ouverture du compte.
+            </div>
+          </div>
+          <Badge tone={performancePeriodePositive ? 'teal' : 'coral'}>
+            {performancePeriodePositive ? 'Période positive' : 'Période négative'}
+          </Badge>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mt-4">
+          <div className="p-3 rounded-xl border" style={{ borderColor: C.line, background: '#FAFBFD' }}>
+            <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>
+              Encours début période
+            </div>
+            <div className="text-sm font-bold mt-1" style={{ color: C.ink, ...F_MONO }}>
+              {fmt(Math.round(encoursDebutPeriode))} {client.devise}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border" style={{ borderColor: C.line, background: '#FAFBFD' }}>
+            <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>
+              Encours fin période
+            </div>
+            <div className="text-sm font-bold mt-1" style={{ color: C.ink, ...F_MONO }}>
+              {fmt(Math.round(client.encours))} {client.devise}
+            </div>
+          </div>
+
+          <div
+            className="p-3 rounded-xl border"
+            style={{
+              borderColor: performancePeriodePositive ? '#B8DFD2' : '#ECC2BD',
+              background: performancePeriodePositive ? '#EAF7F2' : '#FDECEA',
+            }}
+          >
+            <div
+              className="text-[14px] uppercase font-semibold"
+              style={{ color: performancePeriodePositive ? C.teal : C.coral }}
+            >
+              Variation en valeur
+            </div>
+            <div
+              className="text-sm font-bold mt-1"
+              style={{ color: performancePeriodePositive ? C.teal : C.coral, ...F_MONO }}
+            >
+              {variationValeurPeriode >= 0 ? '+' : '-'}
+              {fmt(Math.round(Math.abs(variationValeurPeriode)))} {client.devise}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border" style={{ borderColor: C.line, background: '#FAFBFD' }}>
+            <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>
+              Performance période
+            </div>
+            <div className="mt-1">
+              <Pct v={performancePeriode} />
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border" style={{ borderColor: C.line, background: '#FAFBFD' }}>
+            <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>
+              Rentabilité période
+            </div>
+            <div className="mt-1">
+              <Pct v={rentabilitePeriode} />
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="mt-3 p-3 rounded-xl text-[14px]"
+          style={{ background: '#F7F8FA', color: C.sub, ...F_BODY }}
+        >
+          <b style={{ color: C.ink }}>Lecture :</b>{' '}
+          sur {reportPeriod.toLowerCase()}, le portefeuille affiche une performance de{' '}
+          <b style={{ color: performancePeriodePositive ? C.teal : C.coral }}>
+            {performancePeriode >= 0 ? '+' : ''}{performancePeriode.toFixed(2)} %
+          </b>{' '}
+          correspondant à une variation indicative de{' '}
+          <b style={{ color: performancePeriodePositive ? C.teal : C.coral }}>
+            {variationValeurPeriode >= 0 ? '+' : '-'}
+            {fmt(Math.round(Math.abs(variationValeurPeriode)))} {client.devise}
+          </b>. La rentabilité affichée sur la même période est de{' '}
+          <b style={{ color: C.ink }}>{rentabilitePeriode >= 0 ? '+' : ''}{rentabilitePeriode.toFixed(2)} %</b>.
+        </div>
+      </Card>
+
+      <Card className="p-5" style={{ borderColor: '#D7DCE6', background: '#FCFCFD' }}>
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <Eyebrow>Analyse des flux, coûts et revenus futurs</Eyebrow>
+            <div className="text-base font-bold" style={{ ...F_DISPLAY, color: C.ink }}>
+              Ce qui a influencé le portefeuille pendant la période
+            </div>
+            <div className="text-xs mt-1 max-w-4xl" style={{ color: C.sub, ...F_BODY }}>
+              Dépôts et retraits sur {reportPeriod.toLowerCase()}, coûts de transaction
+              documentés et revenus de dividendes/coupons programmés sur les 12 mois
+              suivant la fin de la période.
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            {reportingApiState.status === 'loading' && (
+              <Badge tone="slate">Connexion API…</Badge>
+            )}
+            {reportingApiDisponible && (
+              <Badge tone="teal">Données réelles · API</Badge>
+            )}
+            {!reportingApiDisponible && reportingSimulationAutorisee && (
+              <Badge tone="gold">Simulation de secours</Badge>
+            )}
+            {reportingProductionStrict && !reportingApiDisponible && (
+              <Badge tone="coral">Production · données indisponibles</Badge>
+            )}
+            <Badge tone="navy">
+              {formatDateFluxClient(plageRapport.debut)} → {formatDateFluxClient(plageRapport.fin)}
+            </Badge>
+          </div>
+        </div>
+
+        {reportingApiState.status === 'error' && reportingMode === 'auto' && (
+          <div
+            className="mt-3 p-3 rounded-xl text-[14px]"
+            style={{ background: '#FFF8ED', color: C.sub }}
+          >
+            <b style={{ color: C.ink }}>API de reporting indisponible :</b>{' '}
+            {reportingApiState.error}. Les valeurs de démonstration sont conservées
+            automatiquement tant que la source réelle n'est pas accessible.
+          </div>
+        )}
+
+        {reportingApiState.status === 'error' && reportingProductionStrict && (
+          <div
+            className="mt-3 p-3 rounded-xl text-[14px]"
+            style={{ background: '#FDECEA', color: C.coral }}
+          >
+            <b>Mode production :</b> {reportingApiState.error}. Aucun montant simulé
+            n'est injecté dans le rapport.
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 mt-4">
+          <div className="xl:col-span-7 rounded-2xl border p-4" style={{ borderColor: C.line, background: '#fff' }}>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <div className="text-lg font-bold" style={{ color: C.ink }}>
+                  Derniers dépôts et retraits de la période
+                </div>
+                <div className="text-[14px] mt-1" style={{ color: C.sub }}>
+                  {fluxPeriode.length} mouvement(s) externe(s) identifié(s)
+                  {fluxPeriodeSimules ? ' · données simulées' : ''}
+                </div>
+              </div>
+              <div className="flex gap-2 flex-wrap">
+                {fluxPeriodeSimules && <Badge tone="gold">Simulation</Badge>}
+                <Badge tone="teal">Dépôts : {fmt(Math.round(depotsPeriode))} {client.devise}</Badge>
+                <Badge tone="gold">Retraits : {fmt(Math.round(retraitsPeriode))} {client.devise}</Badge>
+              </div>
+            </div>
+
+            {fluxPeriodeAnalyse.length > 0 ? (
+              <div className="overflow-x-auto border rounded-xl mt-3" style={{ borderColor: C.line }}>
+                <table className="w-full" style={{ minWidth: 1180 }}>
+                  <thead style={{ background: '#FAFAFC' }}>
+                    <tr>
+                      <Th>Date</Th>
+                      <Th>Nature</Th>
+                      <Th>Libellé</Th>
+                      <Th>Montant</Th>
+                      <Th>Effet sur l'encours</Th>
+                      <Th>Investissement / scénario sans retrait</Th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fluxPeriodeAnalyse.map((flux, index) => {
+                      const depot = flux.type === 'Dépôt';
+                      const investissement95 = flux.investissement95;
+                      const scenario = flux.scenarioSansRetrait;
+                      return (
+                        <tr key={flux.id} style={{ borderTop: index ? `1px solid ${C.line}` : 'none' }}>
+                          <Td mono>{formatDateFluxClient(flux.date)}</Td>
+                          <Td><Badge tone={depot ? 'teal' : 'gold'}>{flux.type}</Badge></Td>
+                          <Td>{flux.libelle}</Td>
+                          <Td mono>{fmt(Math.round(flux.montant))} {flux.devise}</Td>
+                          <Td>
+                            <span className="text-xs font-semibold" style={{ color: depot ? C.teal : C.coral, ...F_MONO }}>
+                              {depot ? '+' : '-'}{fmt(Math.round(flux.montant))} {flux.devise}
+                            </span>
+                          </Td>
+                          <Td>
+                            {depot ? (
+                              <div className="min-w-[260px]">
+                                <div className="text-[14px] font-bold" style={{ color: C.ink }}>
+                                  ≥95 % investi le {formatDateFluxClient(investissement95.date)}
+                                </div>
+                                <div className="text-[13px] mt-1" style={{ color: C.sub }}>
+                                  {investissement95.source}
+                                </div>
+                                <div className="mt-1">
+                                  <Badge tone={investissement95.statut === 'Observé' ? 'teal' : 'gold'}>
+                                    {investissement95.statut}
+                                  </Badge>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="min-w-[360px] space-y-1">
+                                <div className="text-[14px] font-bold" style={{ color: C.ink }}>
+                                  Sans ce retrait : encours estimé à{' '}
+                                  {fmt(Math.round(scenario.encoursHypothetique))} {client.devise}
+                                </div>
+                                <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>
+                                  Écart potentiel : {scenario.ecartEncours >= 0 ? '+' : '-'}
+                                  {fmt(Math.round(Math.abs(scenario.ecartEncours)))} {client.devise}
+                                  {' · '}capital non retiré : {fmt(Math.round(flux.montant))} {client.devise}
+                                  {scenario.fraisVente > 0
+                                    ? ` · frais de vente évités : ${fmt(Math.round(scenario.fraisVente))} ${client.devise}`
+                                    : ''}
+                                </div>
+
+                                {scenario.dernierePosition && (
+                                  <div
+                                    className="mt-2 rounded-lg p-2"
+                                    style={{
+                                      background:
+                                        scenario.dernierePosition.opportuniteManquee >= 0
+                                          ? '#FFF8F6'
+                                          : '#F2FBF7',
+                                    }}
+                                  >
+                                    <div className="text-[13px] font-bold" style={{ color: C.ink }}>
+                                      Dernière position cédée : {scenario.dernierePosition.titre}
+                                    </div>
+                                    <div className="text-[13px] mt-1" style={{ color: C.sub }}>
+                                      {fmt(Math.round(scenario.dernierePosition.quantite))} titre(s)
+                                      {' · '}prix de cession : {fmtPrice(scenario.dernierePosition.prixCession)}{' '}
+                                      {scenario.dernierePosition.devise}
+                                      {' · '}dernière valorisation : {fmtPrice(scenario.dernierePosition.dernierCours)}{' '}
+                                      {scenario.dernierePosition.devise}
+                                    </div>
+                                    <div
+                                      className="text-[13px] font-semibold mt-1"
+                                      style={{
+                                        color:
+                                          scenario.dernierePosition.opportuniteManquee >= 0
+                                            ? C.coral
+                                            : C.teal,
+                                      }}
+                                    >
+                                      {scenario.dernierePosition.natureImpact} :{' '}
+                                      {scenario.dernierePosition.opportuniteManquee >= 0 ? '+' : '-'}
+                                      {fmt(
+                                        Math.round(
+                                          Math.abs(
+                                            scenario.dernierePosition.opportuniteManquee
+                                          )
+                                        )
+                                      )}{' '}
+                                      {client.devise}
+                                      {' · '}
+                                      {scenario.dernierePosition.variationDepuisCessionPct >= 0 ? '+' : ''}
+                                      {scenario.dernierePosition.variationDepuisCessionPct.toFixed(2)} %
+                                      depuis la cession
+                                    </div>
+                                  </div>
+                                )}
+
+                                {scenario.positionsImpactees?.length > 0 ? (
+                                  <div className="text-[13px] mt-1" style={{ color: C.sub }}>
+                                    Impact marché total des positions vendues :{' '}
+                                    <b
+                                      style={{
+                                        color:
+                                          scenario.opportuniteManquee >= 0
+                                            ? C.coral
+                                            : C.teal,
+                                      }}
+                                    >
+                                      {scenario.opportuniteManquee >= 0
+                                        ? 'gain manqué +'
+                                        : 'perte évitée '}
+                                      {fmt(Math.round(Math.abs(scenario.opportuniteManquee)))}{' '}
+                                      {client.devise}
+                                    </b>
+                                    {' · '}gain potentiel non capté : {fmt(Math.round(scenario.gainManque))}{' '}
+                                    {client.devise}
+                                    {' · '}perte potentielle évitée : {fmt(Math.round(scenario.perteEvitee))}{' '}
+                                    {client.devise}
+                                  </div>
+                                ) : (
+                                  <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>
+                                    Faute de position vendue identifiable, estimation résiduelle appliquée :{' '}
+                                    {scenario.performanceResiduellePct >= 0 ? '+' : ''}
+                                    {scenario.performanceResiduellePct.toFixed(2)} %
+                                  </div>
+                                )}
+
+                                <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>
+                                  {scenario.source}
+                                </div>
+
+                                {scenario.ventesAssociees.length > 0 && (
+                                  <div className="text-[13px] font-semibold" style={{ color: C.indigo }}>
+                                    Ventes rapprochées : {scenario.ventesAssociees.length} · couverture du retrait :{' '}
+                                    {scenario.couvertureVentePct.toFixed(1)} %
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </Td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="mt-3 p-5 rounded-xl text-center text-xs" style={{ background: '#F7F8FA', color: C.sub }}>
+                Aucun dépôt ou retrait n'est identifié dans la période sélectionnée.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+              <div className="rounded-xl p-3" style={{ background: '#F2FBF7' }}>
+                <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>Flux net client</div>
+                <div className="text-sm font-bold mt-1" style={{ color: fluxNetPeriode >= 0 ? C.teal : C.coral, ...F_MONO }}>
+                  {fluxNetPeriode >= 0 ? '+' : '-'}{fmt(Math.round(Math.abs(fluxNetPeriode)))} {client.devise}
+                </div>
+              </div>
+              <div className="rounded-xl p-3" style={{ background: '#F7F8FA' }}>
+                <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>Effet mécanique sur l'encours</div>
+                <div className="text-sm font-bold mt-1" style={{ color: C.ink, ...F_MONO }}>
+                  {impactFluxSurEncoursPct >= 0 ? '+' : ''}{impactFluxSurEncoursPct.toFixed(2)} %
+                </div>
+              </div>
+              <div className="rounded-xl p-3" style={{ background: '#EEF2FB' }}>
+                <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>Impact sur la performance</div>
+                <div className="text-sm font-bold mt-1" style={{ color: C.indigo }}>
+                  Neutralisé
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-3 p-3 rounded-xl text-[14px]" style={{ background: '#F7F8FA', color: C.sub }}>
+              <b style={{ color: C.ink }}>Lecture :</b>{' '}
+              les dépôts et retraits modifient la valeur du portefeuille, mais ne constituent
+              ni un gain ni une perte de gestion. Ils sont donc neutralisés dans la lecture de
+              la performance. Le flux net de la période représente{' '}
+              <b style={{ color: C.ink }}>
+                {impactFluxSurEncoursPct >= 0 ? '+' : ''}{impactFluxSurEncoursPct.toFixed(2)} %
+              </b>{' '}
+              de l'encours de début de période à titre d'effet mécanique.
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+              <div className="rounded-xl border p-3" style={{ borderColor: '#CDE9DF', background: '#F2FBF7' }}>
+                <div className="text-[14px] font-bold" style={{ color: C.teal }}>
+                  Dépôts · mise au travail des liquidités
+                </div>
+                <div className="text-[13px] mt-1 leading-relaxed" style={{ color: C.sub }}>
+                  Pour chaque dépôt, le rapport présente la date à laquelle au moins 95 % du
+                  montant a été investi. La date est marquée « Observé » lorsqu'elle peut être
+                  reconstituée à partir des achats documentés ; sinon elle reste explicitement
+                  « Estimé » dans cette maquette.
+                </div>
+              </div>
+              <div className="rounded-xl border p-3" style={{ borderColor: '#F1CFCB', background: '#FFF8F6' }}>
+                <div className="text-[14px] font-bold" style={{ color: C.coral }}>
+                  Retraits · analyse contrefactuelle
+                </div>
+                <div className="text-[13px] mt-1 leading-relaxed" style={{ color: C.sub }}>
+                  Le scénario « sans retrait » ne se limite plus au montant retiré. Lorsqu'une
+                  cession est identifiable, il reconstitue la dernière position vendue, compare le
+                  prix de cession à sa dernière valorisation disponible et mesure le gain manqué ou
+                  la perte évitée. Les frais de vente évitables sont ajoutés séparément. En production,
+                  la valorisation de référence devra être celle observée à la date de fin du rapport.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="xl:col-span-5 space-y-4">
+            <div className="rounded-2xl border p-4" style={{ borderColor: C.line, background: '#fff' }}>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-lg font-bold" style={{ color: C.ink }}>Coûts prélevés sur la période</div>
+                  <div className="text-[14px] mt-1" style={{ color: C.sub }}>Frais documentés dans les mouvements disponibles</div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {avisPeriodeSimules && <Badge tone="gold">Simulation</Badge>}
+                  <Badge tone="gold">{avisPeriode.length} opération(s)</Badge>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 mt-3">
+                <div className="rounded-xl p-3" style={{ background: '#FFF8ED' }}>
+                  <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>Frais de transaction SGI / marché</div>
+                  <div className="text-sm font-bold mt-1" style={{ color: C.ink, ...F_MONO }}>
+                    {fmt(Math.round(fraisTransactionPeriode))} {client.devise}
+                  </div>
+                </div>
+                <div className="rounded-xl p-3" style={{ background: '#F7F8FA' }}>
+                  <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>Frais de fonctionnement du mandat</div>
+                  <div className="text-sm font-bold mt-1" style={{ color: C.ink, ...F_MONO }}>
+                    {fraisFonctionnementPeriode == null
+                      ? 'Non documenté'
+                      : `${fmt(Math.round(fraisFonctionnementPeriode))} ${client.devise}`}
+                  </div>
+                </div>
+              </div>
+
+              {avisPeriode.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  {avisPeriode.map((avis) => (
+                    <div key={avis.id} className="flex items-center justify-between gap-3 p-2 rounded-xl border" style={{ borderColor: C.line }}>
+                      <div>
+                        <div className="text-[14px] font-semibold" style={{ color: C.ink }}>
+                          {avis.sens} · {avis.titre}
+                        </div>
+                        <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>
+                          {avis.date} · {fmt(avis.qte)} titre(s) × {fmtPrice(avis.prix)} {avis.devise}
+                        </div>
+                      </div>
+                      <div className="text-xs font-bold whitespace-nowrap" style={{ color: C.coral, ...F_MONO }}>
+                        -{fmt(Math.round(convertCurrency(avis.calcul.totalFrais, avis.devise, client.devise)))} {client.devise}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="mt-3 p-3 rounded-xl text-[14px]" style={{ background: '#F7F8FA', color: C.sub }}>
+                {avisPeriodeSimules
+                  ? 'Les coûts affichés sont des valeurs de démonstration cohérentes avec la taille du portefeuille. En production, ils seront remplacés par les frais SGI, frais de marché, taxes et frais de gestion réellement enregistrés.'
+                  : 'Les frais de fonctionnement du mandat doivent provenir du barème contractuel ou des mouvements réels lorsqu’ils ne sont pas documentés.'}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border p-4" style={{ borderColor: '#D8E7DF', background: '#FBFEFC' }}>
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div>
+                  <div className="text-lg font-bold" style={{ color: C.ink }}>
+                    Dividendes & coupons prévus — 12 mois glissants
+                  </div>
+                  <div className="text-[14px] mt-1" style={{ color: C.sub }}>
+                    Du {formatDateFluxClient(debutRevenusFuturs)} au {formatDateFluxClient(finRevenusFuturs)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {revenusFutursSimules && <Badge tone="gold">Simulation</Badge>}
+                  <Badge tone="teal">{revenusFuturs12Mois.length} échéance(s)</Badge>
+                </div>
+              </div>
+
+              <div className="mt-3 rounded-xl p-3" style={{ background: '#EAF7F2' }}>
+                <div className="text-[14px] uppercase font-semibold" style={{ color: C.teal }}>
+                  Total attendu sur un an
+                </div>
+                <div className="text-xl font-bold mt-1" style={{ color: C.teal, ...F_MONO }}>
+                  {fmt(Math.round(totalRevenusFuturs12Mois))} {client.devise}
+                </div>
+              </div>
+
+              {revenusFuturs12Mois.length > 0 ? (
+                <div className="mt-3 space-y-2">
+                  {revenusFuturs12Mois.map((flux, index) => (
+                    <div key={`${flux.titre}-${flux.echeance}-${index}`} className="flex items-center justify-between gap-3 p-2 rounded-xl border" style={{ borderColor: C.line, background: '#fff' }}>
+                      <div>
+                        <div className="text-[10px] font-semibold" style={{ color: C.ink }}>
+                          {flux.type} · {flux.titre}
+                        </div>
+                        <div className="text-[9px]" style={{ color: C.sub }}>
+                          Échéance : {flux.echeance}
+                        </div>
+                      </div>
+                      <div className="text-xs font-bold whitespace-nowrap" style={{ color: C.teal, ...F_MONO }}>
+                        +{fmt(Math.round(flux.montantClient))} {client.devise}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mt-3 p-4 rounded-xl text-center text-[10px]" style={{ background: '#F7F8FA', color: C.sub }}>
+                  Aucun dividende ou coupon futur n'est documenté dans le calendrier disponible pour ce portefeuille sur cet horizon.
+                </div>
+              )}
+            </div>
+          </div>
+
+        </div>
+
+        <div
+          className="mt-3 rounded-2xl border px-4 py-3"
+          style={{ borderColor: '#E9D2CC', background: '#FFFCFB' }}
+        >
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className="text-sm font-bold"
+                style={{ color: C.ink }}
+              >
+                Retards de paiements
+              </div>
+              {retardsPaiementsSimules && (
+                <Badge tone="gold">Simulation</Badge>
+              )}
+              <span className="text-[9px]" style={{ color: C.sub }}>
+                Situation au {formatDateFluxClient(plageRapport.fin)}
+              </span>
+            </div>
+
+            <Badge tone={totalRetardsPaiements > 0 ? 'coral' : 'teal'}>
+              {retardsPaiementsAnalyse.length} échéance(s) en retard
+            </Badge>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 mt-2">
+            {[
+              ['Intérêts', totalRetardInterets],
+              ['Coupons', totalRetardCoupons],
+              ['Amortissements', totalRetardAmortissements],
+              ['Total', totalRetardsPaiements],
+            ].map(([label, value]) => (
+              <div
+                key={label}
+                className="rounded-xl border px-3 py-2 flex items-center justify-between gap-3"
+                style={{
+                  borderColor: label === 'Total' ? '#E8BDB5' : C.line,
+                  background: label === 'Total' ? '#FFF0EC' : '#fff',
+                }}
+              >
+                <div
+                  className="text-[9px] uppercase font-semibold"
+                  style={{ color: C.sub }}
+                >
+                  {label}
+                </div>
+                <div
+                  className="text-xs font-bold whitespace-nowrap"
+                  style={{
+                    color: Number(value) > 0 ? C.coral : C.teal,
+                    ...F_MONO,
+                  }}
+                >
+                  {fmt(Math.round(Number(value)))} {client.devise}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {retardsPaiementsApercu.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 mt-2">
+              {retardsPaiementsApercu.map((item) => (
+                <div
+                  key={item.id}
+                  className="rounded-xl border px-3 py-2 flex items-center justify-between gap-3 min-w-0"
+                  style={{ borderColor: C.line, background: '#fff' }}
+                >
+                  <div className="min-w-0">
+                    <div
+                      className="text-[9px] font-semibold truncate"
+                      style={{ color: C.ink }}
+                      title={`${item.type} · ${item.titre}`}
+                    >
+                      {item.type} · {item.titre}
+                    </div>
+                    <div
+                      className="text-[8px] mt-0.5"
+                      style={{ color: C.sub }}
+                    >
+                      Éch. {item.echeance} · {item.joursRetard} j de retard
+                    </div>
+                  </div>
+
+                  <div
+                    className="text-[10px] font-bold whitespace-nowrap shrink-0"
+                    style={{ color: C.coral, ...F_MONO }}
+                  >
+                    {fmt(Math.round(item.montantRetard))} {client.devise}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div
+              className="mt-2 rounded-lg px-3 py-2 text-[9px]"
+              style={{ background: '#F2FBF7', color: C.teal }}
+            >
+              Aucun retard de paiement identifié à la date de fin du rapport.
+            </div>
+          )}
+
+          {retardsPaiementsAnalyse.length > retardsPaiementsApercu.length && (
+            <div className="mt-1.5 text-[8px]" style={{ color: C.sub }}>
+              +{retardsPaiementsAnalyse.length - retardsPaiementsApercu.length}{' '}
+              autre(s) échéance(s) non affichée(s) dans cet aperçu.
+            </div>
+          )}
+        </div>
+
+
+        <div className="mt-4 p-3 rounded-xl text-[10px]" style={{ background: '#FBF7EE', color: C.sub }}>
+          <b style={{ color: C.ink }}>Périmètre des données :</b>{' '}
+          en mode <b>auto</b>, l'API opérationnelle est interrogée en priorité et les valeurs
+          déterministes ne servent que de secours lorsqu'elle est indisponible. En mode <b>production</b>,
+          aucune donnée simulée n'est utilisée. Les mouvements, exécutions, frais, échéanciers et
+          retards de paiements reçus du backend sont normalisés avant affichage ; les badges permettent
+          d'identifier immédiatement la provenance des données.
+        </div>
       </Card>
 
       {reportOpen.notice && (
@@ -17011,12 +19760,421 @@ const gsmLoadGroupedDrafts = () => {
 const gsmPersistGroupedDrafts = (drafts) => {
   if (typeof window === 'undefined') return false;
   try {
-    window.localStorage.setItem(GSM_GROUPED_ORDERS_KEY, JSON.stringify(drafts));
+    gsmPersistStorageKey(GSM_GROUPED_ORDERS_KEY, JSON.stringify(drafts));
     return true;
   } catch {
     return false;
   }
 };
+
+/* ---------------- ORDRES GROUPÉS · DOUBLE IMPACT ESPÈCES / TITRES ----------------
+ *
+ * Simulation comptable simplifiée en partie double économique :
+ *
+ * ACHAT / SOUSCRIPTION / ACQUISITION
+ *   - ordre ouvert     : espèces réservées ; compte titres inchangé ;
+ *   - ordre exécuté   : espèces diminuées ; quantité titres augmentée.
+ *
+ * VENTE / CESSION / LIQUIDATION
+ *   - ordre ouvert     : quantité titres réservée ; espèces inchangées ;
+ *   - ordre exécuté   : quantité titres diminuée ; espèces augmentées.
+ *
+ * Une quantité ouverte n'est jamais présentée comme déjà exécutée. Une annulation
+ * libère la réserve correspondante. En production, les soldes réels viendront des
+ * comptes espèces, positions et exécutions du backend.
+ */
+const gsmGroupedExecutionGroups = (draft) =>
+  draft?.mode === 'precarnet'
+    ? draft.precarnet?.groupes || []
+    : draft?.simulationMarche?.groupes || [];
+
+const gsmGroupedInstructionExecutionStats = (draft, line) => {
+  let quantiteExecutee = 0;
+  let montantExecute = 0;
+  const executions = [];
+
+  gsmGroupedExecutionGroups(draft).forEach((group) => {
+    (group.executions || []).forEach((execution) => {
+      const prixExecution = Number(execution.prix || line.bornePrix || 0);
+      (execution.allocations || [])
+        .filter(
+          (allocation) =>
+            allocation.referenceInstruction === line.id ||
+            allocation.instruction === line.id
+        )
+        .forEach((allocation) => {
+          const quantite = Math.max(0, Number(allocation.quantite || 0));
+          quantiteExecutee += quantite;
+          montantExecute += quantite * prixExecution;
+          executions.push({
+            executionId: execution.id,
+            quantite,
+            prix: prixExecution,
+            montant: quantite * prixExecution,
+            at: execution.at || null,
+          });
+        });
+    });
+  });
+
+  return { quantiteExecutee, montantExecute, executions };
+};
+
+const gsmGroupedOperationDirection = (line) => {
+  const sens = String(
+    line?.sens || line?.operation || line?.typeOperation || ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (
+    [
+      'achat',
+      'acheter',
+      'buy',
+      'souscription',
+      'souscrire',
+      'subscription',
+      'acquisition',
+      'acquerir',
+      'acquérir',
+      'investissement',
+    ].includes(sens)
+  ) {
+    return 'acquisition';
+  }
+
+  if (
+    [
+      'vente',
+      'vendre',
+      'sell',
+      'cession',
+      'ceder',
+      'céder',
+      'liquidation',
+      'liquidite',
+      'liquidité',
+      'desinvestissement',
+      'désinvestissement',
+      'redemption',
+      'rachat',
+    ].includes(sens)
+  ) {
+    return 'cession';
+  }
+
+  return line?.sens === 'Vente' ? 'cession' : 'acquisition';
+};
+
+const gsmGroupedAssetBucket = (line) => {
+  const instrument = CLIENT_TRADABLE_MARKETS.find(
+    (item) =>
+      item.nom === line.titre &&
+      (!line.marche || item.marche === line.marche)
+  );
+  const type = String(
+    instrument?.type ||
+      clientDetailedAssetClass?.(line.titre) ||
+      ''
+  ).toLowerCase();
+
+  if (type.includes('obligation')) return 'obligations';
+  if (type.includes('action')) return 'actions';
+  return 'actions';
+};
+
+const gsmGroupedInstrumentForLine = (line) =>
+  CLIENT_TRADABLE_MARKETS.find(
+    (item) =>
+      item.nom === line.titre &&
+      (!line.marche || item.marche === line.marche)
+  ) ||
+  resolveMarketInstrument?.(line.titre, line.marche) ||
+  {
+    nom: line.titre,
+    marche: line.marche,
+    devise: line.devise,
+    type: gsmGroupedAssetBucket(line) === 'obligations' ? 'Obligation' : 'Action',
+    cours: Number(line.bornePrix || 0),
+  };
+
+const gsmGroupedPortfolioSimulation = (
+  portefeuille,
+  drafts = []
+) => {
+  const cashReference = gsmEstimatedCash(portefeuille);
+  const compteEspecesReference =
+    cashReference.amount == null
+      ? null
+      : Math.max(0, Number(cashReference.amount));
+
+  let reserveActions = 0;
+  let reserveObligations = 0;
+  let achatsExecutes = 0;
+  let ventesExecutees = 0;
+  let ordresOuverts = 0;
+  let ordresExecutes = 0;
+
+  const lignes = [];
+  const titresMap = new Map();
+
+  const ensureTitre = (line) => {
+    const key = `${line.marche || ''}::${line.titre}`;
+    if (titresMap.has(key)) return titresMap.get(key);
+
+    const instrument = gsmGroupedInstrumentForLine(line);
+    const soldeReference = gsmGroupedAvailableHolding(
+      portefeuille,
+      instrument
+    );
+
+    const titre = {
+      key,
+      titre: line.titre,
+      marche: line.marche || instrument?.marche || portefeuille?.marche,
+      devise: line.devise || instrument?.devise || portefeuille?.devise,
+      classe: gsmGroupedAssetBucket(line),
+      source: soldeReference.source,
+      indicative: Boolean(soldeReference.indicative),
+      quantiteReference:
+        soldeReference.amount == null
+          ? null
+          : Math.max(0, Number(soldeReference.amount)),
+      achatsExecutesQte: 0,
+      ventesExecuteesQte: 0,
+      ventesReserveesQte: 0,
+      valeurAchatsExecutees: 0,
+      valeurVentesExecutees: 0,
+      lignes: [],
+    };
+    titresMap.set(key, titre);
+    return titre;
+  };
+
+  (drafts || []).forEach((draft) => {
+    (draft?.lignes || [])
+      .filter(
+        (line) =>
+          String(line.clientId) === String(portefeuille?.id)
+      )
+      .forEach((line) => {
+        const direction = gsmGroupedOperationDirection(line);
+        const quantiteInitiale = Math.max(
+          0,
+          Number(line.quantite || line.quantiteAnnulee || 0)
+        );
+        const {
+          quantiteExecutee,
+          montantExecute,
+          executions,
+        } = gsmGroupedInstructionExecutionStats(draft, line);
+
+        const quantiteRestante = line.annuleAt
+          ? 0
+          : Math.max(0, quantiteInitiale - quantiteExecutee);
+
+        const prixReservation = Math.max(
+          0,
+          Number(line.bornePrix || 0)
+        );
+
+        const fxTitre = Number(
+          FX[line.devise || portefeuille.devise] || 0
+        );
+        const fxPortefeuille = Number(
+          FX[portefeuille.devise] || 0
+        );
+        const facteurConversion =
+          fxTitre > 0 && fxPortefeuille > 0
+            ? fxTitre / fxPortefeuille
+            : 1;
+
+        const montantReserveLocal =
+          quantiteRestante * prixReservation * facteurConversion;
+        const montantExecuteLocal =
+          Math.max(0, montantExecute) * facteurConversion;
+        const bucket = gsmGroupedAssetBucket(line);
+        const titreImpact = ensureTitre(line);
+
+        if (direction === 'acquisition') {
+          if (bucket === 'obligations') {
+            reserveObligations += montantReserveLocal;
+          } else {
+            reserveActions += montantReserveLocal;
+          }
+          achatsExecutes += montantExecuteLocal;
+          titreImpact.achatsExecutesQte += quantiteExecutee;
+          titreImpact.valeurAchatsExecutees += montantExecuteLocal;
+        } else {
+          ventesExecutees += montantExecuteLocal;
+          titreImpact.ventesExecuteesQte += quantiteExecutee;
+          titreImpact.ventesReserveesQte += quantiteRestante;
+          titreImpact.valeurVentesExecutees += montantExecuteLocal;
+        }
+
+        if (quantiteRestante > 0) ordresOuverts += 1;
+        if (quantiteExecutee > 0) ordresExecutes += 1;
+
+        const ligneImpact = {
+          id: line.id,
+          lotId: draft.id,
+          titre: line.titre,
+          marche: line.marche,
+          devise: line.devise,
+          sens: line.sens,
+          direction,
+          bucket,
+          quantiteInitiale,
+          quantiteExecutee,
+          quantiteRestante,
+          prixReservation,
+          montantReserveLocal:
+            direction === 'acquisition' ? montantReserveLocal : 0,
+          titresReserves:
+            direction === 'cession' ? quantiteRestante : 0,
+          executeLocal: montantExecuteLocal,
+          executions,
+          annule: Boolean(line.annuleAt),
+        };
+
+        lignes.push(ligneImpact);
+        titreImpact.lignes.push(ligneImpact);
+      });
+  });
+
+  const enCoursInvestissement =
+    reserveActions + reserveObligations;
+
+  /*
+   * Solde comptable espèces après SEULEMENT les exécutions :
+   * achats = débit ; ventes = crédit.
+   */
+  const compteEspecesApresExecutions =
+    compteEspecesReference == null
+      ? null
+      : Math.max(
+          0,
+          compteEspecesReference -
+            achatsExecutes +
+            ventesExecutees
+        );
+
+  /*
+   * Solde disponible : le cash réservé aux acquisitions ouvertes est
+   * indisponible, mais reste comptablement dans le compte espèces.
+   */
+  const compteEspecesDisponible =
+    compteEspecesApresExecutions == null
+      ? null
+      : Math.max(
+          0,
+          compteEspecesApresExecutions -
+            enCoursInvestissement
+        );
+
+  const positionsTitres = [...titresMap.values()]
+    .map((position) => {
+      const quantiteComptable =
+        position.quantiteReference == null
+          ? null
+          : Math.max(
+              0,
+              position.quantiteReference +
+                position.achatsExecutesQte -
+                position.ventesExecuteesQte
+            );
+
+      const quantiteDisponible =
+        quantiteComptable == null
+          ? null
+          : Math.max(
+              0,
+              quantiteComptable -
+                position.ventesReserveesQte
+            );
+
+      return {
+        ...position,
+        quantiteComptable,
+        quantiteDisponible,
+        variationExecutee:
+          position.achatsExecutesQte -
+          position.ventesExecuteesQte,
+      };
+    })
+    .sort((a, b) => a.titre.localeCompare(b.titre, 'fr'));
+
+  const titresAchetes = positionsTitres.reduce(
+    (total, position) =>
+      total + Number(position.achatsExecutesQte || 0),
+    0
+  );
+  const titresVendus = positionsTitres.reduce(
+    (total, position) =>
+      total + Number(position.ventesExecuteesQte || 0),
+    0
+  );
+  const titresReservesVente = positionsTitres.reduce(
+    (total, position) =>
+      total + Number(position.ventesReserveesQte || 0),
+    0
+  );
+
+  return {
+    portefeuilleId: portefeuille?.id,
+    devise: portefeuille?.devise,
+    source: cashReference.source,
+
+    // Compte espèces
+    compteEspecesReference,
+    achatsExecutes,
+    ventesExecutees,
+    variationEspecesExecutee:
+      ventesExecutees - achatsExecutes,
+    compteEspecesApresExecutions,
+    enCoursInvestissement,
+    pourInvestissementActions: reserveActions,
+    pourInvestissementObligations: reserveObligations,
+    compteEspecesDisponible,
+
+    // Compte titres
+    positionsTitres,
+    titresAchetes,
+    titresVendus,
+    titresReservesVente,
+
+    ordresOuverts,
+    ordresExecutes,
+    concerne:
+      achatsExecutes > 0 ||
+      ventesExecutees > 0 ||
+      enCoursInvestissement > 0 ||
+      titresReservesVente > 0 ||
+      lignes.some((line) => line.annule),
+    lignes,
+  };
+};
+
+/*
+ * Alias conservé pour les écrans déjà branchés lors de l'étape précédente.
+ * Il retourne désormais le moteur complet espèces + titres.
+ */
+const gsmGroupedLiquidityImpactForPortfolio = (
+  portefeuille,
+  drafts = []
+) => gsmGroupedPortfolioSimulation(portefeuille, drafts);
+
+const gsmGroupedLiquidityImpacts = (
+  clients = CLIENTS,
+  drafts = []
+) =>
+  (clients || [])
+    .map((client) => ({
+      client,
+      impact: gsmGroupedPortfolioSimulation(client, drafts),
+    }))
+    .filter(({ impact }) => impact.concerne);
 
 const gsmGroupedCsv = (draft) => {
   const rows = [
@@ -18182,6 +21340,31 @@ function OrdresGroupes({ go, initial = {}, drafts = [], onSaveDraft, onDeleteDra
   // CLIENTS est synchronisé avec /api/snapshot par l'application hôte.
   const clients = Array.isArray(CLIENTS) ? CLIENTS : [];
   const instruments = CLIENT_TRADABLE_MARKETS;
+  const impactsLiquiditePortefeuilles = gsmGroupedLiquidityImpacts(
+    clients,
+    drafts
+  );
+  const totalLiquiditeReservee = impactsLiquiditePortefeuilles.reduce(
+    (total, item) =>
+      total +
+      Number(item.impact.enCoursInvestissement || 0) *
+        Number(FX[item.client.devise] || 1),
+    0
+  );
+  const totalAchatsExecutes = impactsLiquiditePortefeuilles.reduce(
+    (total, item) =>
+      total +
+      Number(item.impact.achatsExecutes || 0) *
+        Number(FX[item.client.devise] || 1),
+    0
+  );
+  const totalVentesExecutees = impactsLiquiditePortefeuilles.reduce(
+    (total, item) =>
+      total +
+      Number(item.impact.ventesExecutees || 0) *
+        Number(FX[item.client.devise] || 1),
+    0
+  );
   const selectedInstrumentObjects = selectedTitles.map((name) =>
     instruments.find((item) => item.nom === name)
   ).filter(Boolean);
@@ -19702,6 +22885,219 @@ function OrdresGroupes({ go, initial = {}, drafts = [], onSaveDraft, onDeleteDra
         )}
       </Card>
 
+      <Card
+        className="p-4 space-y-3"
+        style={{ borderColor: '#C9D5EA', background: '#FBFCFF' }}
+      >
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <Eyebrow>Simulation espèces & compte titres</Eyebrow>
+            <h3 className="text-sm font-bold" style={{ color: C.ink }}>
+              Impact bidirectionnel des ordres groupés
+            </h3>
+            <p className="text-[10px] mt-1 max-w-4xl" style={{ color: C.sub }}>
+              Les acquisitions débitent les espèces et créditent les titres après
+              exécution. Les cessions débitent les titres et créditent les espèces.
+              Les reliquats non exécutés restent uniquement réservés.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Badge tone="navy">
+              {impactsLiquiditePortefeuilles.length} portefeuille(s) mobilisé(s)
+            </Badge>
+            <Badge tone="coral">
+              Achats exécutés ≈ {fmt(Math.round(totalAchatsExecutes))} XOF
+            </Badge>
+            <Badge tone="teal">
+              Ventes exécutées ≈ {fmt(Math.round(totalVentesExecutees))} XOF
+            </Badge>
+            <Badge tone="gold">
+              Réserve achats ≈ {fmt(Math.round(totalLiquiditeReservee))} XOF
+            </Badge>
+          </div>
+        </div>
+
+        {impactsLiquiditePortefeuilles.length > 0 ? (
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+            {impactsLiquiditePortefeuilles.map(({ client, impact }) => (
+              <div
+                key={client.id}
+                className="rounded-xl border p-3"
+                style={{ borderColor: C.line, background: '#fff' }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div
+                      className="text-xs font-bold truncate"
+                      style={{ color: C.ink }}
+                    >
+                      {client.nom}
+                    </div>
+                    <div className="text-[9px] mt-0.5" style={{ color: C.sub }}>
+                      {client.marche} · {client.devise} · {impact.source}
+                    </div>
+                  </div>
+                  <Badge tone={impact.ordresOuverts > 0 ? 'gold' : 'teal'}>
+                    {impact.ordresOuverts} ordre(s) ouvert(s)
+                  </Badge>
+                </div>
+
+                <div className="mt-3">
+                  <div className="text-[9px] font-bold uppercase" style={{ color: C.sub }}>
+                    Compte espèces
+                  </div>
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mt-1.5">
+                    <div className="rounded-lg p-2" style={{ background: '#F7F8FA' }}>
+                      <div className="text-[8px] uppercase font-semibold" style={{ color: C.sub }}>
+                        Avant
+                      </div>
+                      <div className="text-[10px] font-bold mt-1" style={{ ...F_MONO, color: C.ink }}>
+                        {impact.compteEspecesReference == null
+                          ? 'Non documenté'
+                          : `${fmt(Math.round(impact.compteEspecesReference))} ${client.devise}`}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg p-2" style={{ background: '#FFF4F1' }}>
+                      <div className="text-[8px] uppercase font-semibold" style={{ color: C.sub }}>
+                        Achats exécutés
+                      </div>
+                      <div className="text-[10px] font-bold mt-1" style={{ ...F_MONO, color: C.coral }}>
+                        -{fmt(Math.round(impact.achatsExecutes))} {client.devise}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg p-2" style={{ background: '#EAF8F3' }}>
+                      <div className="text-[8px] uppercase font-semibold" style={{ color: C.sub }}>
+                        Ventes exécutées
+                      </div>
+                      <div className="text-[10px] font-bold mt-1" style={{ ...F_MONO, color: C.teal }}>
+                        +{fmt(Math.round(impact.ventesExecutees))} {client.devise}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg p-2" style={{ background: '#FFF8E9' }}>
+                      <div className="text-[8px] uppercase font-semibold" style={{ color: C.sub }}>
+                        Réservé achats
+                      </div>
+                      <div className="text-[10px] font-bold mt-1" style={{ ...F_MONO, color: C.gold }}>
+                        {fmt(Math.round(impact.enCoursInvestissement))} {client.devise}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg p-2" style={{ background: '#EFF8F5' }}>
+                      <div className="text-[8px] uppercase font-semibold" style={{ color: C.sub }}>
+                        Disponible
+                      </div>
+                      <div className="text-[10px] font-bold mt-1" style={{ ...F_MONO, color: C.teal }}>
+                        {impact.compteEspecesDisponible == null
+                          ? 'À contrôler'
+                          : `${fmt(Math.round(impact.compteEspecesDisponible))} ${client.devise}`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="mt-2 rounded-lg border p-2.5"
+                  style={{ borderColor: '#EAD9AD', background: '#FFFCF5' }}
+                >
+                  <div className="text-[9px] font-bold" style={{ color: C.ink }}>
+                    Liquidité réservée
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2 text-[9px]">
+                    <div className="flex justify-between gap-2">
+                      <span style={{ color: C.sub }}>En cours d'investissement</span>
+                      <b style={{ ...F_MONO, color: C.gold }}>
+                        {fmt(Math.round(impact.enCoursInvestissement))} {client.devise}
+                      </b>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span style={{ color: C.sub }}>Pour investissement Actions</span>
+                      <b style={{ ...F_MONO, color: C.navy }}>
+                        {fmt(Math.round(impact.pourInvestissementActions))} {client.devise}
+                      </b>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span style={{ color: C.sub }}>Pour investissement Obligations</span>
+                      <b style={{ ...F_MONO, color: C.indigo }}>
+                        {fmt(Math.round(impact.pourInvestissementObligations))} {client.devise}
+                      </b>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="mt-2 rounded-lg border p-2.5"
+                  style={{ borderColor: '#DCE3F1', background: '#FAFBFE' }}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="text-[11px] font-bold" style={{ color: C.ink }}>
+                      Compte titres
+                    </div>
+                    <div className="text-[10px]" style={{ color: C.sub }}>
+                      +{fmt(impact.titresAchetes)} acheté(s) · -{fmt(impact.titresVendus)} vendu(s)
+                      {' · '}{fmt(impact.titresReservesVente)} réservé(s) à la vente
+                    </div>
+                  </div>
+
+                  <div className="mt-1.5 space-y-1">
+                    {impact.positionsTitres.slice(0, 5).map((position) => (
+                      <div
+                        key={position.key}
+                        className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-3 items-center text-[10px]"
+                      >
+                        <span className="truncate font-semibold" style={{ color: C.ink }}>
+                          {position.titre}
+                        </span>
+                        <span style={{ color: C.sub }}>
+                          Avant {position.quantiteReference == null ? '—' : fmt(position.quantiteReference)}
+                        </span>
+                        <span
+                          style={{
+                            color:
+                              position.variationExecutee > 0
+                                ? C.teal
+                                : position.variationExecutee < 0
+                                ? C.coral
+                                : C.sub,
+                          }}
+                        >
+                          Exéc. {position.variationExecutee >= 0 ? '+' : ''}
+                          {fmt(position.variationExecutee)}
+                        </span>
+                        <b style={{ ...F_MONO, color: C.navy }}>
+                          Dispo {position.quantiteDisponible == null ? '—' : fmt(position.quantiteDisponible)}
+                        </b>
+                      </div>
+                    ))}
+                    {impact.positionsTitres.length > 5 && (
+                      <div className="text-[8px]" style={{ color: C.sub }}>
+                        +{impact.positionsTitres.length - 5} autre(s) ligne(s) titres.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div
+            className="rounded-xl p-4 text-center text-xs"
+            style={{ background: '#F7F8FA', color: C.sub }}
+          >
+            Aucun portefeuille ne porte encore d'impact lié à un ordre groupé.
+          </div>
+        )}
+
+        <div className="text-[9px]" style={{ color: C.sub }}>
+          <b style={{ color: C.ink }}>Règle de simulation :</b>{' '}
+          les exécutions modifient les soldes comptables. Les ordres encore ouverts
+          ne modifient que les disponibilités : cash réservé pour une acquisition,
+          titres réservés pour une cession. Une annulation libère la réserve.
+        </div>
+      </Card>
+
       <Card className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <h3 className="text-sm font-bold" style={{ color: C.ink }}>Brouillons d’ordres groupés ({drafts.length})</h3>
@@ -20361,7 +23757,7 @@ const gsmCarnetLoadDemo = () => {
 const gsmCarnetSaveDemo = (orders) => {
   if (typeof window === 'undefined') return false;
   try {
-    window.localStorage.setItem(GSM_CARNET_DEMO_KEY, JSON.stringify(
+    gsmPersistStorageKey(GSM_CARNET_DEMO_KEY, JSON.stringify(
       Object.fromEntries(orders.map((order) => [order.id, order]))));
     return true;
   } catch { return false; }
@@ -26782,7 +30178,7 @@ function CessionRetrait({
 
   const sauvegarderModeleContrepartie = () => {
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       'opcvm-gsm-cession-interne-constraints',
       JSON.stringify(contrepartieContraintes)
     );
@@ -36276,7 +39672,7 @@ const lireDecisionsComite = () => {
 const sauvegarderDecisionsComite = (decisions) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       DECISIONS_COMITE_STORAGE_KEY,
       JSON.stringify(decisions)
     );
@@ -37328,6 +40724,8 @@ function PriseDecisions({ go }) {
 const COMITE_RAPPORT_CONFIG_KEY = 'opcvm-gsm-rapport-comite-config-v2';
 const COMITE_RAPPORT_SUIVI_KEY = 'opcvm-gsm-rapport-comite-suivi-v2';
 const COMITE_RAPPORT_ANNUAIRE_KEY = 'opcvm-gsm-rapport-comite-annuaire-v1';
+const COMITE_RAPPORT_ENVOIS_CLIENTS_KEY =
+  'opcvm-gsm-rapport-comite-envois-clients-v1';
 
 const comiteLireStockage = (key, fallback) => {
   if (typeof window === 'undefined') return fallback;
@@ -37942,6 +41340,8 @@ function Comite({
   const [filtreBourse, setFiltreBourse] = useState('Toutes');
   const [filtreSecteur, setFiltreSecteur] = useState('Tous');
   const [filtreClient, setFiltreClient] = useState('');
+  const [filtreTypeProfilSynthese, setFiltreTypeProfilSynthese] =
+    useState('Tous');
   const [onglet, setOnglet] = useState('seance');
   const [marcheHistoriqueBourse, setMarcheHistoriqueBourse] = useState('BRVM');
   const [marcheHistoriqueIndice, setMarcheHistoriqueIndice] = useState('BRVM-C');
@@ -37980,11 +41380,17 @@ function Comite({
   const [rechercheParticipant, setRechercheParticipant] = useState('');
   const [nouveauParticipantNom, setNouveauParticipantNom] = useState('');
   const [nouveauParticipantFonction, setNouveauParticipantFonction] = useState('');
+  const [envoiRapportsOuvert, setEnvoiRapportsOuvert] = useState(false);
+  const [envoiRapportsEnCours, setEnvoiRapportsEnCours] = useState(false);
+  const [historiqueEnvoisClients, setHistoriqueEnvoisClients] = useState(() => {
+    const initial = comiteLireStockage(COMITE_RAPPORT_ENVOIS_CLIENTS_KEY, []);
+    return Array.isArray(initial) ? initial : [];
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
-      window.localStorage.setItem(
+      gsmPersistStorageKey(
         COMITE_RAPPORT_ANNUAIRE_KEY,
         JSON.stringify(annuaireComite)
       );
@@ -38032,7 +41438,7 @@ function Comite({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    try { window.localStorage.setItem(COMITE_SEANCE_STORAGE_KEY, JSON.stringify(seance)); }
+    try { gsmPersistStorageKey(COMITE_SEANCE_STORAGE_KEY, JSON.stringify(seance)); }
     catch { /* Les choix restent en mémoire. */ }
   }, [seance]);
   useEffect(() => {
@@ -38533,30 +41939,135 @@ function Comite({
 
   // IMPORTANT : ces agrégats étaient auparavant définis dans AnalysePortefeuille,
   // et étaient donc hors portée de Comite (ReferenceError, écran vide).
-  const comiteRepartition = (keyFn) => {
+  //
+  // La Synthèse marché possède maintenant son propre filtre de type de profil
+  // (Particulier / Institutionnel). Il ne modifie pas les autres onglets du
+  // Comité : seul le périmètre des répartitions et de la lecture consolidée
+  // de la Synthèse est recalculé.
+  const typeProfilClient = (client) =>
+    PROFILE_TYPE_LABEL[client?.type] || client?.type || 'Non renseigné';
+
+  const clientsSynthese =
+    filtreTypeProfilSynthese === 'Tous'
+      ? clients
+      : clients.filter(
+          (client) => typeProfilClient(client) === filtreTypeProfilSynthese
+        );
+
+  const totalRefSynthese = clientsSynthese.reduce(
+    (somme, client) =>
+      somme +
+      comiteConvertirMontant(client.encours, client.devise, devise),
+    0
+  );
+
+  const rentabilitePondereeSynthese =
+    totalRefSynthese > 0
+      ? clientsSynthese.reduce(
+          (somme, client) =>
+            somme +
+            comiteConvertirMontant(
+              client.encours,
+              client.devise,
+              devise
+            ) *
+              Number(client.rentabilite || 0),
+          0
+        ) / totalRefSynthese
+      : 0;
+
+  const comiteRepartitionSynthese = (keyFn) => {
     const cumul = {};
-    clients.forEach((client) => {
+    clientsSynthese.forEach((client) => {
       const cle = keyFn(client);
-      cumul[cle] = (cumul[cle] || 0) +
+      cumul[cle] =
+        (cumul[cle] || 0) +
         comiteConvertirMontant(client.encours, client.devise, devise);
     });
     return Object.entries(cumul)
       .map(([name, montant]) => ({
-        name, value: Math.round(comitePourcentage(montant, totalRef) * 10) / 10,
+        name,
+        value:
+          Math.round(
+            comitePourcentage(montant, totalRefSynthese) * 10
+          ) / 10,
       }))
       .filter((r) => r.value > 0);
   };
+
   const assetMixAnalyse = ASSET_KEYS.map((name) => {
-    const montant = clients.reduce((somme, c) =>
-      somme + comiteConvertirMontant(
-        Number(c.encours || 0) * Number(c.alloc?.[name] || 0) / 100,
-        c.devise, devise
-      ), 0
+    const montant = clientsSynthese.reduce(
+      (somme, client) =>
+        somme +
+        comiteConvertirMontant(
+          (Number(client.encours || 0) *
+            Number(client.alloc?.[name] || 0)) /
+            100,
+          client.devise,
+          devise
+        ),
+      0
     );
-    return { name, value: Number(comitePourcentage(montant, totalRef).toFixed(1)) };
-  });
-  const marketMixAnalyse = comiteRepartition((c) => `${c.marche} (${c.devise})`);
-  const countryMixAnalyse = comiteRepartition((c) => c.pays || 'Non renseigné');
+    return {
+      name,
+      value: Number(
+        comitePourcentage(montant, totalRefSynthese).toFixed(1)
+      ),
+    };
+  }).filter((part) => part.value > 0);
+
+  const marketMixAnalyse = comiteRepartitionSynthese(
+    (client) => `${client.marche} (${client.devise})`
+  );
+  const countryMixAnalyse = comiteRepartitionSynthese(
+    (client) => client.pays || 'Non renseigné'
+  );
+
+  const risquesSynthese = clientsSynthese
+    .flatMap((client) =>
+      Object.keys(client.cible || {})
+        .map((classe) => {
+          const actuel = Number(client.alloc?.[classe] || 0);
+          const cible = Number(client.cible?.[classe] || 0);
+          return {
+            id: `${client.id}-${classe}`,
+            client: client.nom,
+            marche: client.marche,
+            classe,
+            actuel,
+            cible,
+            ecart: actuel - cible,
+          };
+        })
+        .filter((risque) => Math.abs(risque.ecart) >= 5)
+    )
+    .sort((a, b) => Math.abs(b.ecart) - Math.abs(a.ecart));
+
+  const marcheStatsSynthese = [
+    ...new Set(clientsSynthese.map((client) => client.marche).filter(Boolean)),
+  ]
+    .map((marche) => {
+      const sousEnsemble = clientsSynthese.filter(
+        (client) => client.marche === marche
+      );
+      const encours = sousEnsemble.reduce(
+        (somme, client) =>
+          somme +
+          comiteConvertirMontant(
+            client.encours,
+            client.devise,
+            devise
+          ),
+        0
+      );
+      return {
+        marche,
+        nb: sousEnsemble.length,
+        encours,
+        poids: comitePourcentage(encours, totalRefSynthese),
+      };
+    })
+    .sort((a, b) => b.encours - a.encours);
 
   const risques = clients.flatMap((c) =>
     Object.keys(c.cible || {}).map((classe) => {
@@ -38961,7 +42472,7 @@ function Comite({
       };
       if (typeof window !== 'undefined') {
         try {
-          window.localStorage.setItem(COMITE_RAPPORT_SUIVI_KEY, JSON.stringify(prochain));
+          gsmPersistStorageKey(COMITE_RAPPORT_SUIVI_KEY, JSON.stringify(prochain));
         } catch { /* le suivi reste en mémoire */ }
       }
       return prochain;
@@ -38982,7 +42493,7 @@ function Comite({
     setConfig(prochainConfig);
     if (typeof window !== 'undefined') {
       try {
-        window.localStorage.setItem(COMITE_RAPPORT_CONFIG_KEY, JSON.stringify(prochainConfig));
+        gsmPersistStorageKey(COMITE_RAPPORT_CONFIG_KEY, JSON.stringify(prochainConfig));
         setMessage(`${decisionsPourRapport.length} décision(s) intégrée(s) au compte rendu. Paramètres enregistrés localement.`);
         setEditerRapport(false);
       } catch {
@@ -38990,6 +42501,154 @@ function Comite({
       }
     }
   };
+
+  const construireRapportClient = (client) => {
+    const allocationsClient = allocationsPourRapport.filter(({ allocation }) => {
+      const portefeuilles = allocation?.portefeuillesEligibles || [];
+      return (
+        portefeuilles.length === 0 ||
+        portefeuilles.includes(client.nom) ||
+        portefeuilles.includes(client.id) ||
+        portefeuilles.includes(client.numeroCompte)
+      );
+    });
+
+    const decisionsClient = Array.from(
+      new Map(
+        allocationsClient.map(({ decision }) => [String(decision.id), decision])
+      ).values()
+    );
+
+    return {
+      reference: `RPT-${config.dateComite || formatIsoLocalDate(new Date())}-${client.id}`,
+      clientId: client.id,
+      client: client.nom,
+      numeroCompte: client.numeroCompte || client.compte || client.id,
+      periode: config.periode,
+      dateSituation: config.dateComite,
+      gestionnaire: config.gestionnaire || 'Gestionnaire',
+      marche: client.marche,
+      pays: client.pays,
+      devise: client.devise,
+      encours: Number(client.encours || 0),
+      performanceIndicative: Number(client.perf || 0),
+      rentabiliteIndicative: Number(client.rentabilite || 0),
+      profilRisque: client.profilRisque || client.risque || '—',
+      allocation: {
+        Actions: Number(client.alloc?.Actions || 0),
+        'Obl. souveraines': Number(client.alloc?.['Obl. souveraines'] || 0),
+        'Obl. privées': Number(client.alloc?.['Obl. privées'] || 0),
+        Liquidité: Number(client.alloc?.Liquidité || 0),
+      },
+      cible: { ...(client.cible || {}) },
+      decisions: decisionsClient.map((decision) => ({
+        id: decision.id,
+        date: decision.libelleDate || decision.creeLe || '',
+        allocations: (decision.allocations || [])
+          .filter((allocation) => {
+            const portefeuilles = allocation?.portefeuillesEligibles || [];
+            return (
+              portefeuilles.length === 0 ||
+              portefeuilles.includes(client.nom) ||
+              portefeuilles.includes(client.id) ||
+              portefeuilles.includes(client.numeroCompte)
+            );
+          })
+          .map((allocation) => ({
+            instrument: allocation.instrument,
+            marche: allocation.marche,
+            sens: allocation.sens,
+            pourcentageOperation: allocation.pourcentageOperation,
+            typeOrdre: allocation.typeOrdre,
+            prixObjectif: allocation.prixObjectif,
+          })),
+      })),
+      commentaireGeneral:
+        config.commentaires ||
+        'Aucun commentaire général communiqué pour cette période.',
+      genereLe: new Date().toISOString(),
+    };
+  };
+
+  const envoyerRapportsATousLesClients = async () => {
+    if (!clients.length || envoiRapportsEnCours) return;
+
+    if (config.statut === 'Brouillon') {
+      setMessage(
+        "Le rapport est encore au statut « Brouillon ». Passez-le en revue ou validez-le localement avant l'envoi aux clients."
+      );
+      setEditerRapport(true);
+      return;
+    }
+
+    const confirmation =
+      typeof window === 'undefined' ||
+      window.confirm(
+        `Préparer et envoyer un rapport individualisé à ${clients.length} client(s) ? Chaque client recevra uniquement les informations de son propre portefeuille.`
+      );
+
+    if (!confirmation) return;
+
+    setEnvoiRapportsEnCours(true);
+
+    try {
+      const rapports = clients.map(construireRapportClient);
+      const dateEnvoi = new Date().toISOString();
+
+      /*
+       * Prototype :
+       * - chaque rapport est individualisé afin de ne jamais exposer les données
+       *   d'un autre mandat ;
+       * - aucun service e-mail / notification n'est encore connecté dans ce
+       *   fichier. Le lot est donc journalisé comme "Envoi simulé".
+       *
+       * Production :
+       * remplacer cette journalisation par un endpoint backend sécurisé qui
+       * génère le PDF de chaque client, résout son canal/adresse de notification,
+       * envoie le document, puis retourne un statut par destinataire.
+       */
+      const lot = {
+        id: `SEND-${Date.now()}`,
+        dateEnvoi,
+        periode: config.periode,
+        dateSituation: config.dateComite,
+        gestionnaire: config.gestionnaire || 'Gestionnaire',
+        nombreClients: rapports.length,
+        statut: 'Envoi simulé',
+        rapports: rapports.map((rapport) => ({
+          reference: rapport.reference,
+          clientId: rapport.clientId,
+          client: rapport.client,
+          numeroCompte: rapport.numeroCompte,
+          statut: 'Préparé',
+          canal: 'À connecter',
+        })),
+      };
+
+      const prochainHistorique = [lot, ...historiqueEnvoisClients].slice(0, 30);
+      setHistoriqueEnvoisClients(prochainHistorique);
+
+      if (typeof window !== 'undefined') {
+        try {
+          gsmPersistStorageKey(
+            COMITE_RAPPORT_ENVOIS_CLIENTS_KEY,
+            JSON.stringify(prochainHistorique)
+          );
+        } catch {
+          // Le lot reste visible dans la session React si le stockage est indisponible.
+        }
+      }
+
+      setMessage(
+        `${rapports.length} rapport(s) client individualisé(s) préparé(s). Envoi simulé enregistré ; connectez le service e-mail/API pour l'expédition réelle.`
+      );
+      setEnvoiRapportsOuvert(true);
+    } finally {
+      setEnvoiRapportsEnCours(false);
+    }
+  };
+
+  const dernierLotEnvoiClients = historiqueEnvoisClients[0] || null;
 
   const exporterCsv = () => {
     const lignes = [
@@ -39125,7 +42784,7 @@ function Comite({
       suiviDecisions: suiviDecisionsArchive,
     }].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 24);
     setArchivesComite(prochain);
-    try { window.localStorage.setItem(COMITE_ARCHIVES_STORAGE_KEY, JSON.stringify(prochain)); }
+    try { gsmPersistStorageKey(COMITE_ARCHIVES_STORAGE_KEY, JSON.stringify(prochain)); }
     catch { /* PV téléchargé même si l’archive locale échoue. */ }
     enregistrerConfig();
     setMessage('Projet de PV Word téléchargé. Archive de séance enregistrée localement ; signature et validation restent à réaliser.');
@@ -39167,7 +42826,129 @@ function Comite({
           </p>
         </div>
 
+        <div
+          id="gsm-comite-actions"
+          className="flex items-center gap-2 flex-wrap justify-end gsm-comite-no-print"
+        >
+          <Btn
+            tone="ghost"
+            onClick={() => setEnvoiRapportsOuvert((value) => !value)}
+          >
+            Suivi des envois
+          </Btn>
+          <Btn
+            tone="gold"
+            disabled={envoiRapportsEnCours || clients.length === 0}
+            onClick={envoyerRapportsATousLesClients}
+          >
+            {envoiRapportsEnCours
+              ? 'Préparation des rapports…'
+              : `Envoyer le rapport à tous les clients (${clients.length})`}
+          </Btn>
+        </div>
       </div>
+
+      {envoiRapportsOuvert && (
+        <Card
+          className="p-4 md:p-5 gsm-comite-no-print"
+          style={{ borderColor: C.gold, background: '#FFFCF5' }}
+        >
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <Eyebrow>Diffusion du reporting client</Eyebrow>
+              <div className="text-sm font-bold" style={{ color: C.ink }}>
+                Envoi groupé, rapports individualisés
+              </div>
+              <p className="text-[11px] mt-1 max-w-3xl" style={{ color: C.sub }}>
+                Le gestionnaire déclenche un seul lot, mais le système prépare un
+                document propre à chaque mandat. Aucun client ne reçoit les
+                données d'un autre portefeuille.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Badge tone="navy">{clients.length} client(s)</Badge>
+              <Badge tone="gold">Canal réel à connecter</Badge>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4">
+            <div className="rounded-xl border p-3" style={{ borderColor: C.line, background: '#fff' }}>
+              <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+                Rapport
+              </div>
+              <div className="text-xs font-bold mt-1" style={{ color: C.ink }}>
+                {config.periode}
+              </div>
+              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                Situation au {config.dateComite || '—'}
+              </div>
+            </div>
+            <div className="rounded-xl border p-3" style={{ borderColor: C.line, background: '#fff' }}>
+              <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+                Dernier lot
+              </div>
+              <div className="text-xs font-bold mt-1" style={{ color: C.ink }}>
+                {dernierLotEnvoiClients
+                  ? `${dernierLotEnvoiClients.nombreClients} rapport(s)`
+                  : 'Aucun envoi'}
+              </div>
+              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                {dernierLotEnvoiClients
+                  ? new Date(dernierLotEnvoiClients.dateEnvoi).toLocaleString('fr-FR')
+                  : '—'}
+              </div>
+            </div>
+            <div className="rounded-xl border p-3" style={{ borderColor: C.line, background: '#fff' }}>
+              <div className="text-[10px] uppercase font-semibold" style={{ color: C.sub }}>
+                Statut
+              </div>
+              <div className="mt-1">
+                <Badge tone={dernierLotEnvoiClients ? 'teal' : 'slate'}>
+                  {dernierLotEnvoiClients?.statut || 'Non envoyé'}
+                </Badge>
+              </div>
+              <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+                Aucun e-mail réel n'est expédié par cette maquette.
+              </div>
+            </div>
+          </div>
+
+          {dernierLotEnvoiClients?.rapports?.length > 0 && (
+            <div className="mt-4 overflow-x-auto border rounded-xl" style={{ borderColor: C.line, background: '#fff' }}>
+              <table className="w-full" style={{ minWidth: 760 }}>
+                <thead style={{ background: '#FAFAFC' }}>
+                  <tr>
+                    <Th>Client</Th>
+                    <Th>Compte</Th>
+                    <Th>Référence rapport</Th>
+                    <Th>Canal</Th>
+                    <Th>Statut</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dernierLotEnvoiClients.rapports.map((rapport) => (
+                    <tr key={rapport.reference} style={{ borderTop: `1px solid ${C.line}` }}>
+                      <Td className="font-semibold">{rapport.client}</Td>
+                      <Td mono>{rapport.numeroCompte}</Td>
+                      <Td mono>{rapport.reference}</Td>
+                      <Td>{rapport.canal}</Td>
+                      <Td><Badge tone="gold">{rapport.statut}</Badge></Td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="mt-4 p-3 rounded-xl text-[10px]" style={{ background: '#F6F8FC', color: C.sub }}>
+            <b style={{ color: C.ink }}>Préparation production :</b>{' '}
+            connecter un endpoint backend sécurisé d'envoi de reporting,
+            utiliser les coordonnées clients validées/KYC, générer un PDF
+            individualisé, journaliser les erreurs par destinataire et conserver
+            la preuve de remise. Le front ne doit jamais contenir de clé SMTP.
+          </div>
+        </Card>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 gsm-comite-no-print">
         {[
@@ -40711,6 +44492,27 @@ function Comite({
                       className="block text-xs font-semibold"
                       style={{ color: C.sub }}
                     >
+                      Type de profil
+                    </span>
+                    <select
+                      value={filtreTypeProfilSynthese}
+                      onChange={(e) =>
+                        setFiltreTypeProfilSynthese(e.target.value)
+                      }
+                      className="w-full px-3 py-2 rounded-xl border text-sm"
+                      style={{ borderColor: C.line }}
+                    >
+                      <option value="Tous">Tous les profils</option>
+                      <option value="Particulier">Particulier</option>
+                      <option value="Institutionnel">Institutionnel</option>
+                    </select>
+                  </label>
+
+                  <label className="min-w-[165px] space-y-1">
+                    <span
+                      className="block text-xs font-semibold"
+                      style={{ color: C.sub }}
+                    >
                       Secteur recommandé
                     </span>
                     <select
@@ -40729,6 +44531,7 @@ function Comite({
                     tone="ghost"
                     onClick={() => {
                       setFiltreBourse('Toutes');
+                      setFiltreTypeProfilSynthese('Tous');
                       setFiltreSecteur('Tous');
                       setFiltreClient('');
                     }}
@@ -40987,25 +44790,65 @@ function Comite({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <Card className="p-5">
-              <Eyebrow>Répartition des actifs · calculée</Eyebrow>
-              <Donut data={assetMixAnalyse} size={220} />
-              <div className="space-y-1 text-xs">
-                {assetMixAnalyse.map((r) => (
-                  <div key={r.name} className="flex justify-between gap-4"><span>{r.name}</span><b>{r.value}%</b></div>
-                ))}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <Eyebrow>Répartition des actifs · calculée</Eyebrow>
+                <Badge tone="navy">
+                  {filtreTypeProfilSynthese === 'Tous'
+                    ? 'Tous les profils'
+                    : filtreTypeProfilSynthese}
+                  {' · '}
+                  {clientsSynthese.length} portefeuille(s)
+                </Badge>
               </div>
+              {clientsSynthese.length > 0 ? (
+                <>
+                  <Donut data={assetMixAnalyse} size={220} />
+                  <div className="space-y-1 text-xs">
+                    {assetMixAnalyse.map((r) => (
+                      <div key={r.name} className="flex justify-between gap-4">
+                        <span>{r.name}</span><b>{r.value}%</b>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div
+                  className="mt-4 p-6 rounded-xl text-center text-xs"
+                  style={{ background: '#F7F8FA', color: C.sub }}
+                >
+                  Aucun portefeuille ne correspond au type de profil sélectionné.
+                </div>
+              )}
             </Card>
             <Card className="p-5">
-              <Eyebrow>Répartition par marché · calculée</Eyebrow>
-              <Donut data={marketMixAnalyse} size={220} />
-              <div className="space-y-1 text-xs">
-                {marcheStats.map((r) => (
-                  <div key={r.marche} className="flex justify-between gap-4">
-                    <span>{r.marche} · {r.nb} portefeuille(s)</span>
-                    <b>{r.poids.toFixed(1)}%</b>
-                  </div>
-                ))}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <Eyebrow>Répartition par marché · calculée</Eyebrow>
+                <Badge tone="navy">
+                  {filtreTypeProfilSynthese === 'Tous'
+                    ? 'Tous les profils'
+                    : filtreTypeProfilSynthese}
+                </Badge>
               </div>
+              {clientsSynthese.length > 0 ? (
+                <>
+                  <Donut data={marketMixAnalyse} size={220} />
+                  <div className="space-y-1 text-xs">
+                    {marcheStatsSynthese.map((r) => (
+                      <div key={r.marche} className="flex justify-between gap-4">
+                        <span>{r.marche} · {r.nb} portefeuille(s)</span>
+                        <b>{r.poids.toFixed(1)}%</b>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div
+                  className="mt-4 p-6 rounded-xl text-center text-xs"
+                  style={{ background: '#F7F8FA', color: C.sub }}
+                >
+                  Aucun portefeuille ne correspond au type de profil sélectionné.
+                </div>
+              )}
             </Card>
           </div>
           <Card className="p-5">
@@ -41013,9 +44856,11 @@ function Comite({
               <div>
                 <Eyebrow>Lecture consolidée</Eyebrow>
                 <div className="text-xs mt-1" style={{ color: C.sub }}>
-                  Rentabilité pondérée indicative : <b>{rentabilitePonderee.toFixed(2)}%</b> ·
-                  Portefeuilles avec écarts d'allocation ≥ 5 points : <b>{new Set(risques.map((r) => r.client)).size}</b> ·
-                  Écarts repérés : <b>{risques.length}</b>.
+                  Profil analysé : <b>{filtreTypeProfilSynthese === 'Tous' ? 'Tous' : filtreTypeProfilSynthese}</b> ·
+                  Portefeuilles : <b>{clientsSynthese.length}</b> ·
+                  Rentabilité pondérée indicative : <b>{rentabilitePondereeSynthese.toFixed(2)}%</b> ·
+                  Portefeuilles avec écarts d'allocation ≥ 5 points : <b>{new Set(risquesSynthese.map((r) => r.client)).size}</b> ·
+                  Écarts repérés : <b>{risquesSynthese.length}</b>.
                 </div>
               </div>
               <Badge tone="gold">Seuil d'alerte indicatif : 5 pts</Badge>
@@ -41024,10 +44869,19 @@ function Comite({
               <div>
                 <div className="text-xs font-bold mb-2">Exposition par pays</div>
                 {countryMixAnalyse.map((r) => (
-                  <div key={r.name} className="flex justify-between text-xs py-1 border-b" style={{ borderColor: C.line }}>
+                  <div
+                    key={r.name}
+                    className="flex justify-between text-xs py-1 border-b"
+                    style={{ borderColor: C.line }}
+                  >
                     <span>{r.name}</span><b>{r.value}%</b>
                   </div>
                 ))}
+                {countryMixAnalyse.length === 0 && (
+                  <div className="text-xs py-2" style={{ color: C.sub }}>
+                    Aucune exposition pour ce type de profil.
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-xs font-bold mb-2">Trésorerie prévisionnelle à 30 jours · calendrier de démonstration</div>
@@ -41377,6 +45231,119 @@ function ClientForecastReadOnly({portefeuilles,orders=[],devise,goClient}) {
   const policy=clientLoadHorizonPolicy(type);
   const forecast=clientForecastInputs(portefeuilles,orders,type,policy,settings);
   return <ClientForecastSummary forecast={forecast} devise={devise} settings={settings} source={settings.institutionFlows?'import':clientAlmWithDemo(policy,type,portefeuilles.reduce((a,p)=>a+clientPortfolioValueIn(p,'XOF'),0)).almSource} goClient={goClient} compact/>;
+}
+
+/* Intervention 1 — diagnostic autonome, sans modification des allocations existantes. */
+function ClientDiversificationDiagnostic({ portefeuilles, devise }) {
+  const [open, setOpen] = useState(false);
+  const [profile, setProfile] = useState(/institutionnel/i.test(CLIENT_GESTION_LIBRE.typeClient) ? 'institution' : 'particulier');
+  const [axis, setAxis] = useState('classe');
+  const [lookThrough, setLookThrough] = useState(false);
+  const [scope, setScope] = useState('all');
+  const [threshold, setThreshold] = useState(25);
+  const selected = portefeuilles.filter(p => scope === 'all' || p.id === scope);
+  const demo = {
+    'FCP Horizon UEMOA': [['SONATEL', 'Sénégal', 30], ['ECOBANK CI', 'Côte d’Ivoire', 25], ['Obligation Trésor CI 6.5% 2029', 'Côte d’Ivoire', 45]],
+    'FCP Nigeria Balanced Income': [['MTN NIGERIA', 'Nigeria', 30], ['ZENITH BANK', 'Nigeria', 25], ['Obligation Trésor NGN 2028', 'Nigeria', 45]],
+    'FCP Ghana Income Fund': [['GCB BANK', 'Ghana', 40], ['Obligation Corporate GSE 2027', 'Ghana', 60]],
+  };
+  const direct = selected.flatMap(p => [
+    { instrument: 'Liquidité', classe: 'Liquidité', pays: p.pays, secteur: 'Liquidité', emetteur: 'Non renseigné', devise: p.devise, sgi: p.sgi, amount: clientCashIn(p, devise) },
+    ...(p.lignes || []).map(l => ({ instrument: l.instrument, classe: clientDetailedAssetClass(l.instrument), pays: l.paysEmetteur || 'Non renseigné', secteur: l.secteur || clientMarket(l.instrument)?.secteur || CLIENT_SECTEUR_INSTRUMENT[l.instrument] || 'Non renseigné', emetteur: l.emetteur || 'Non renseigné', devise: p.devise, sgi: p.sgi, amount: convertCurrency(clientLineValue(l), p.devise, devise) }))
+  ]).filter(r => Number.isFinite(r.amount) && r.amount > 0);
+  const fundRows = direct.filter(r => /FCP|SICAV|OPCVM/i.test(r.classe));
+  const total = direct.reduce((s,r) => s+r.amount,0);
+  const fundTotal = fundRows.reduce((s,r) => s+r.amount,0);
+  const covered = fundRows.filter(r => demo[r.instrument]).reduce((s,r) => s+r.amount,0);
+  const rows = direct.flatMap(r => lookThrough && demo[r.instrument] ? demo[r.instrument].map(([instrument,pays,pct]) => ({...r,instrument,pays,classe:clientDetailedAssetClass(instrument),secteur:clientMarket(instrument)?.secteur || CLIENT_SECTEUR_INSTRUMENT[instrument] || 'Non renseigné',emetteur:'Non renseigné',amount:r.amount*pct/100})) : [r]);
+  const axes = {classe:'Classe d’actifs',instrument:'Instrument',pays:'Pays de l’émetteur',secteur:'Secteur',emetteur:'Émetteur',devise:'Devise du compte',sgi:'SGI'};
+  const group = key => { const m = new Map(); rows.forEach(r => m.set(r[key] || 'Non renseigné',(m.get(r[key] || 'Non renseigné') || 0)+r.amount)); return [...m].map(([name,amount])=>({name,amount,pct:total?100*amount/total:0})).sort((a,b)=>b.amount-a.amount); };
+  const stats = Object.keys(axes).map(key=>{const g=group(key);const unknown=g.find(r=>r.name==='Non renseigné')?.pct || 0;const hhi=g.reduce((s,r)=>s+(r.pct/100)**2,0);return {key,g,unknown,hhi,score:total && unknown===0 ? 100*(1-hhi):null};});
+  const current = stats.find(s=>s.key===axis);
+  const scored = stats.filter(s=>['classe','instrument','secteur','devise','sgi','pays','emetteur'].includes(s.key)&&s.score!==null);
+  const score = scored.length ? scored.reduce((s,r)=>s+r.score,0)/scored.length:null;
+  const funds = [...new Set(fundRows.map(r=>r.instrument))].filter(n=>demo[n]);
+  const pairs = funds.flatMap((a,i)=>funds.slice(i+1).map(b=>({a,b,pct:demo[a].reduce((s,[n,,w])=>s+Math.min(w,demo[b].find(x=>x[0]===n)?.[2]||0),0)})));
+  const alerts = stats.flatMap(s=>s.g.filter(r=>r.name!=='Non renseigné' && r.pct>threshold).map(r=>({...r,key:s.key})));
+  const pct = n => n.toFixed(1)+' %';
+  return <Card className="p-4" style={{borderColor:C.line}}>
+    <div className="flex items-center justify-between gap-3 flex-wrap"><div><Eyebrow>Analyse du patrimoine</Eyebrow><div className="text-sm font-bold" style={{color:C.ink}}>Diversification et concentrations</div><div className="text-xs" style={{color:C.sub}}>Diagnostic indicatif · {score===null?'Score indisponible':`${score.toFixed(1)} / 100`} · {alerts.length} alertes indicatives</div></div><Btn tone="ghost" onClick={()=>setOpen(v=>!v)}>{open?'Réduire':'Voir le diagnostic'}</Btn></div>
+    {open && <div className="mt-4 space-y-4">
+      <div className="flex flex-wrap items-end gap-3 text-xs">
+        <label>Profil d’analyse<select className="block border rounded-lg p-2" value={profile} onChange={e=>setProfile(e.target.value)}><option value="institution">Institutionnel</option><option value="particulier">Particulier</option></select></label>
+        <label>Périmètre<select className="block border rounded-lg p-2 max-w-xs" value={scope} onChange={e=>setScope(e.target.value)}><option value="all">Tous les portefeuilles</option>{portefeuilles.map(p=><option key={p.id} value={p.id}>{p.nom}</option>)}</select></label>
+        <label>Seuil indicatif (%)<input className="block border rounded-lg p-2 w-24" type="number" min="1" max="100" value={threshold} onChange={e=>setThreshold(Math.max(1,Math.min(100,Number(e.target.value)||1)))}/></label>
+        <label className="flex items-center gap-2 pb-2"><input type="checkbox" checked={lookThrough} onChange={e=>setLookThrough(e.target.checked)}/> Simuler la transparisation des OPCVM</label>
+      </div>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">{[['Score indicatif',score===null?'—':score.toFixed(1)+' / 100'],['Avoirs analysés',fmt(Math.round(total))+' '+devise],['Poids OPCVM',total?pct(100*fundTotal/total):'—'],['Couverture OPCVM simulable',fundTotal?pct(100*covered/fundTotal):'—']].map(([label,value])=><div key={label} className="border rounded-xl p-3" style={{borderColor:C.line}}><div className="text-xs" style={{color:C.sub}}>{label}</div><b>{value}</b></div>)}</div>
+      <p className="text-xs" style={{color:C.sub}}>Score = moyenne de 100 × (1 − HHI) sur les axes entièrement renseignés ({scored.length}/7). Mesure descriptive, non réglementaire ; ne mesure ni volatilité ni risque de perte. Les montants positifs sont analysés ; positions négatives exclues. La devise est celle du compte, pas nécessairement celle du risque économique.</p>
+      <div className="flex flex-wrap gap-2">{Object.entries(axes).map(([key,label])=><button key={key} onClick={()=>setAxis(key)} className="px-3 py-2 rounded-lg border text-xs" style={{background:axis===key?C.navy:C.card,color:axis===key?'#fff':C.ink,borderColor:C.line}}>{label}</button>)}</div>
+      <div className="space-y-2">{current.g.map(r=><div key={r.name} className="text-xs"><div className="flex justify-between gap-2"><span>{r.name}</span><b>{pct(r.pct)} · {fmt(Math.round(r.amount))} {devise}</b></div><div className="h-2 rounded-full" style={{background:C.line}}><div className="h-2 rounded-full" style={{width:`${r.pct}%`,background:r.name==='Non renseigné'?C.sub:r.pct>threshold?C.coral:C.teal}}/></div></div>)}</div>
+      <div className="text-xs" style={{color:C.sub}}>Couverture de l’axe : {total?pct(100-current.unknown):'—'} {profile==='institution' && current.score!==null && `· HHI : ${current.hhi.toFixed(4)} · Nombre effectif : ${(1/current.hhi).toFixed(2)}`}</div>
+      <div className="border rounded-xl p-3" style={{borderColor:C.line}}><b className="text-sm">Alertes de concentration · seuil de simulation {threshold}%</b><div className="mt-2 space-y-1 text-xs">{alerts.length?alerts.map(r=><div key={r.key+r.name} style={{color:C.coral}}>{axes[r.key]} · {r.name} : {pct(r.pct)}</div>):'Aucun dépassement identifié sur les catégories renseignées.'}</div><p className="text-xs mt-2" style={{color:C.sub}}>Ces alertes ne modifient pas Mes limites ni la politique de placement.</p></div>
+      <div className="border rounded-xl p-3" style={{borderColor:C.line}}><b className="text-sm">Expositions indirectes et chevauchements OPCVM</b><p className="text-xs mt-1" style={{color:C.sub}}>Compositions fictives, non issues des SGO. La transparisation remplace les fonds couverts sans double comptage ; les autres restent opaques.</p>{lookThrough ? <div className="text-xs mt-2 space-y-1">{funds.map(n=><div key={n}><b>{n}</b> : {demo[n].map(([name,,w])=>`${name} (${w}%)`).join(' · ')}</div>)}{pairs.map(p=><div key={p.a+p.b}>{p.a} / {p.b} : {pct(p.pct)} de chevauchement pondéré</div>)}{pairs.length===0&&<div>Comparaison indisponible : moins de deux fonds couverts.</div>}{funds.length===0&&<div>Aucune composition de démonstration disponible.</div>}</div>:<p className="text-xs mt-2">Activez la simulation pour consulter les compositions et chevauchements.</p>}</div>
+    </div>}
+  </Card>;
+}
+
+// Gestion libre : replier sans démonter les composants ni perdre les saisies.
+function ClientCollapsibleSection({ title, children }) {
+  const [open, setOpen] = useState(true);
+  const contentId = useId();
+  return <section className="rounded-2xl border" style={{borderColor:C.line}}>
+    <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl" style={{background:C.card}}>
+      <span className="text-xs font-semibold" style={{color:C.ink}}>{title}</span>
+      <button type="button" aria-expanded={open} aria-controls={contentId} onClick={()=>setOpen(v=>!v)} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold" style={{borderColor:C.line,color:C.navy,background:C.card}}><ChevronRight size={14} style={{transform:open?'rotate(90deg)':'rotate(0deg)',transition:'transform 160ms ease'}}/>{open?'Masquer':'Ouvrir'}</button>
+    </div>
+    <div id={contentId} hidden={!open} className="p-2">{children}</div>
+  </section>;
+}
+
+function ClientFutureCapacity({forecast,settings,portefeuilles,devise,liquiditeDisponible,type}) {
+  const [extra,setExtra]=useState({});
+  const [showMonths,setShowMonths]=useState(false);
+  const [showInputs,setShowInputs]=useState(false);
+  const labels={amortissements:'Remboursements de principal / amortissements',couponsInterets:'Intérêts et coupons',dividendes:'Dividendes',distributions:'Distributions OPCVM / FCTC',loyers:'Loyers',produitsCession:'Produits de cession programmés',autres:'Autres encaissements financiers'};
+  const keys=Object.keys(labels);
+  const money=v=>`${fmt(convertCurrency(v,'XOF',devise))} ${devise}`;
+  const base=settings.institutionFlows ? settings.institutionFlows.base : AUJOURDHUI.getFullYear()*12+AUJOURDHUI.getMonth();
+  const months=settings.months;
+  const rate=settings.scenario==='central'?settings.recovery/100:CLIENT_FORECAST_SCENARIOS[settings.scenario];
+  const ids=new Set(portefeuilles.map(p=>p.id));
+  const seen=new Set();
+  const flows=clientGetUpcomingIncome().filter(f=>{
+    if(!ids.has(f.portefeuilleId)||!/^à recevoir$/i.test(String(f.statut||'').trim())||!Object.hasOwn(FX,f.devise)||!Number.isFinite(Number(f.montant))||Number(f.montant)<=0)return false;
+    const key=f.id||[f.portefeuilleId,f.date,f.type,f.instrument,f.montant,f.devise].join('|');
+    if(seen.has(key))return false;seen.add(key);return true;
+  }).map(f=>{const d=parseFR(String(f.date||''));return {...f,month:d.getFullYear()*12+d.getMonth()-base,key:clientReinvestmentCriterionKey(f.type),xof:convertCurrency(Number(f.montant),f.devise,'XOF')};});
+  const scheduled=flows.filter(f=>f.month>=1&&f.month<=months);
+  const overdue=flows.filter(f=>f.month<=0);
+  const rows=forecast.rows.map(r=>{
+    const byType=Object.fromEntries(keys.map(k=>[k,scheduled.filter(f=>f.month===r.month&&f.key===k).reduce((a,f)=>a+f.xof,0)+(r.month>0?Math.max(0,Number(extra[`${r.month}:${k}`])||0):0)]));
+    const financial=Object.values(byType).reduce((a,b)=>a+b,0);
+    return {...r,byType,financial,financialRetained:financial*rate};
+  });
+  let cum=0;
+  const timeline=rows.map(r=>{cum+=r.financialRetained;return {...r,combinedBalance:r.balance+cum,combinedNet:r.net+cum};});
+  const end=timeline.at(-1);
+  const financial=rows.reduce((a,r)=>a+r.financial,0);
+  const gross=forecast.gross+financial, retained=forecast.incoming+financial*rate;
+  const net=retained-forecast.out;
+  const deficit=Math.max(0,-Math.min(...timeline.map(r=>r.combinedNet)));
+  const safe=Math.max(0,Math.min(...timeline.map(r=>r.combinedNet)));
+  const externalLabel=type==='retraite'?'Cotisations de retraite, dotations et autres recettes externes':type==='assurance'?'Primes, recouvrements de réassurance et autres recettes externes':'Recettes institutionnelles externes';
+  const metrics=[['Liquidité disponible actuelle',liquiditeDisponible, 'Trésorerie actuelle nette des réservations d’ordres, avant réserve de sécurité.',true],['Flux futurs bruts attendus',gross,'Somme des recettes institutionnelles externes et des encaissements financiers prévus, avant coefficient de recouvrement. Le principal remboursé est un encaissement, pas un revenu.'],['Flux futurs retenus',retained,'Flux externes et financiers pondérés par le coefficient du scénario.'],['Décaissements futurs',forecast.out,'Pensions, prestations, sinistres, charges et autres engagements externes prévus.'],['Solde net des flux futurs',net,'Encaissements retenus moins décaissements, hors trésorerie initiale et réserve.'],['Réserve minimale à échéance',end.reserve,'Stock de sécurité à conserver à la fin de la période, non une charge cumulée.'],[`Excédent projeté à ${months} mois après réserve`,Math.max(0,end.combinedNet),'Max(0 ; liquidité initiale + flux futurs retenus − décaissements − réserve finale). Avant nouveaux placements.'],['Capacité immédiate prudente',safe,'Minimum du solde après réserve sur tous les mois, départ inclus, plafonné à zéro en cas de déficit.'],['Déficit maximal après réserve',deficit,'Plus grand manque de trésorerie après réserve sur la période, départ inclus.']];
+  return <Card className="p-4"><Eyebrow>Capacité immédiate et future</Eyebrow>
+    <div className="text-sm mt-2" style={{color:C.sub}}>Projection élargie · {months} mois · scénario {settings.scenario} ({Math.round(rate*100)} % de recouvrement) · référence {clientFlowMonthLabel(base)}. Flux institutionnels et financiers distincts, avant nouveaux placements.</div>
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">{metrics.map(([label,v,note,native])=><div key={label} className="border rounded-xl p-3" style={{borderColor:C.line}}><div className="text-xs font-semibold flex items-center gap-2">{label}<ClientForecastIndicatorInfo label={label} note={note} anchored/></div><div className="text-lg font-bold mt-1" style={{color:v<0||label.startsWith('Déficit')&&v>0?C.coral:C.ink}}>{native?`${fmt(v)} ${devise}`:money(v)}</div></div>)}</div>
+    <div className="mt-4 text-sm font-bold">Composition des encaissements futurs</div>
+    <div className="overflow-x-auto mt-2"><table className="w-full text-sm text-left"><thead><tr><th className="p-2">Nature du flux</th><th className="p-2 text-right">Montant brut</th><th className="p-2 text-right">Montant retenu</th></tr></thead><tbody><tr><td className="p-2">{externalLabel}<ClientForecastIndicatorInfo label={externalLabel} note="Flux externes issus des hypothèses ALM ou du fichier institutionnel importé. Ils excluent les flux SGI." anchored/></td><td className="p-2 text-right">{money(forecast.gross)}</td><td className="p-2 text-right">{money(forecast.incoming)}</td></tr>{keys.map(k=>{const v=rows.reduce((a,r)=>a+r.byType[k],0);return <tr key={k} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2">{labels[k]}<ClientForecastIndicatorInfo label={labels[k]} note={k==='amortissements'?'Capital restitué par les titres à échéance ou selon leur tableau d’amortissement ; distinct des intérêts.':k==='produitsCession'?'Uniquement cessions explicitement programmées ; aucune vente automatique supposée.':'Encaissements datés des portefeuilles et compléments de simulation saisis, sans double comptage.'} anchored/></td><td className="p-2 text-right">{money(v)}</td><td className="p-2 text-right">{money(v*rate)}</td></tr>;})}<tr className="font-bold" style={{borderTop:`2px solid ${C.line}`}}><td className="p-2">Total</td><td className="p-2 text-right">{money(gross)}</td><td className="p-2 text-right">{money(retained)}</td></tr></tbody></table></div>
+    <div className="text-xs mt-2" style={{color:C.sub}}>{scheduled.length} tombée(s) datée(s) retenue(s) · {overdue.length} flux antérieur(s) ou du mois de référence exclu(s), à rapprocher du compte espèces. Les échéances absentes ne sont pas inventées. Les flux de démonstration SGI restent fictifs.</div>
+    <div className="flex gap-2 flex-wrap mt-3"><Btn tone="ghost" onClick={()=>setShowInputs(v=>!v)}>{showInputs?'Masquer':'Simuler des flux financiers complémentaires'}</Btn><Btn tone="ghost" onClick={()=>setShowMonths(v=>!v)}>{showMonths?'Masquer':'Voir'} l’échéancier mensuel</Btn></div>
+    {showInputs&&<div className="border rounded-xl p-3 mt-3" style={{borderColor:C.line}}><div className="text-sm font-bold">Hypothèses complémentaires · XOF</div><div className="text-xs my-2">Saisir uniquement les flux non déjà présents dans les échéanciers SGI ou les recettes externes. Hypothèses locales, non contractuelles. Aucun ordre ni compte n’est modifié.</div><div className="flex gap-2 flex-wrap mb-2"><Btn tone="ghost" onClick={()=>{const a=forecast.rows[0].assets;setExtra({[`${Math.min(6,months)}:amortissements`]:Math.round(a*.05),[`${Math.min(3,months)}:couponsInterets`]:Math.round(a*.01),[`${Math.min(9,months)}:dividendes`]:Math.round(a*.005)});}}>Charger un exemple fictif</Btn><Btn tone="ghost" onClick={()=>setExtra({})}>Réinitialiser</Btn></div><div className="overflow-x-auto"><table className="text-xs w-full"><thead><tr><th>Mois</th>{keys.map(k=><th key={k} className="p-2">{labels[k]}</th>)}</tr></thead><tbody>{rows.slice(1).map(r=><tr key={r.month}><td className="p-2">{clientFlowMonthLabel(base+r.month)}</td>{keys.map(k=><td key={k} className="p-1"><input aria-label={`${labels[k]} mois ${r.month}`} type="number" min="0" step="1000" className="border rounded p-1 w-28" value={extra[`${r.month}:${k}`]??''} placeholder="0" onChange={e=>setExtra(s=>({...s,[`${r.month}:${k}`]:e.target.value===''?'':Math.max(0,Number(e.target.value)||0)}))}/></td>)}</tr>)}</tbody></table></div></div>}
+    {showMonths&&<div className="overflow-x-auto mt-3"><table className="w-full text-xs text-right"><thead><tr>{['Mois','Recettes externes retenues','Flux financiers retenus','Décaissements','Trésorerie finale','Réserve','Solde après réserve'].map(x=><th key={x} className="p-2">{x}</th>)}</tr></thead><tbody>{timeline.map(r=><tr key={r.month} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2">{r.month?clientFlowMonthLabel(base+r.month):'Départ'}</td>{[r.incoming,r.financialRetained,r.out,r.combinedBalance,r.reserve,r.combinedNet].map((v,i)=><td key={i} className="p-2" style={{color:v<0?C.coral:C.ink}}>{money(v)}</td>)}</tr>)}</tbody></table></div>}
+    <div className="text-xs mt-3" style={{color:C.sub}}>Note : cette projection élargie complète la projection ALM externe existante. Les critères de réinvestissement, les limites d’allocation et les placements programmés doivent être contrôlés séparément. Un excédent futur ne permet pas d’envoyer une IOI aujourd’hui. Aucun rendement futur ni variation de change implicite.</div>
+  </Card>;
 }
 
 function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
@@ -43419,7 +47386,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         </Card>
       </div>
 
-      {clientHasForecast(typeInstitution)&&<ClientForecastSummary forecast={forecast} devise={devise} settings={forecastSettings} update={updateForecastSettings} goClient={goClient} source={forecastSettings.institutionFlows?'import':politiqueHorizonsNormalisee.almSource} type={typeInstitution}/>}
+      {clientHasForecast(typeInstitution)&&<ClientCollapsibleSection title="Prévisions de trésorerie"><ClientForecastSummary forecast={forecast} devise={devise} settings={forecastSettings} update={updateForecastSettings} goClient={goClient} source={forecastSettings.institutionFlows?'import':politiqueHorizonsNormalisee.almSource} type={typeInstitution}/></ClientCollapsibleSection>}
+      <ClientCollapsibleSection title="Portefeuilles par SGI et allocation consolidée">
       <div className="grid grid-cols-3 gap-4">
         <Card className="col-span-2 p-0 overflow-hidden">
           <div className="p-4 flex items-center justify-between">
@@ -43592,6 +47560,9 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         </div>
       </div>
 
+      </ClientCollapsibleSection>
+
+      <ClientCollapsibleSection title="Politique de placement · horizons de ressources">
       <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
         <div className="flex items-start justify-between gap-4 flex-wrap">
           <div>
@@ -43667,6 +47638,11 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         </div>
       </Card>
 
+      </ClientCollapsibleSection>
+
+      <ClientDiversificationDiagnostic portefeuilles={portefeuilles} devise={devise} />
+
+      <ClientCollapsibleSection title="Historique du patrimoine">
       <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div className="p-4 flex items-start justify-between gap-4 flex-wrap">
           <div>
@@ -44144,6 +48120,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           </div>
         </div>
       </Card>
+
+      </ClientCollapsibleSection>
 
       <Card className="p-0 overflow-hidden" style={{ borderColor: C.navy }}>
         <div className="p-4 flex items-start justify-between gap-4 flex-wrap">
@@ -44726,7 +48704,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
       )}
 
 
-      {forecast&&<Card className="p-4"><Eyebrow>Capacité immédiate et future</Eyebrow><div className="grid grid-cols-2 gap-3 mt-2"><div><div className="text-xs">Liquidité disponible actuelle</div><b>{fmt(liquiditeDisponible)} {devise}</b></div><div><div className="text-xs">Excédent projeté à {forecastSettings.months} mois après réserve</div><b>{fmt(convertCurrency(forecast.capacity,'XOF',devise))} {devise}</b></div></div><div className="text-xs mt-2" style={{color:C.sub}}>Les opportunités futures sont uniquement à étudier ; aucune IOI n’est autorisée sur cette base. Examiner la trésorerie intermédiaire et les limites avant programmation.</div></Card>}
+      {forecast&&<ClientCollapsibleSection title="Capacité immédiate et future"><ClientFutureCapacity key={typeInstitution} forecast={forecast} settings={forecastSettings} portefeuilles={portefeuilles} devise={devise} liquiditeDisponible={liquiditeDisponible} type={typeInstitution}/></ClientCollapsibleSection>}
       <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div
           className="p-5 flex items-start justify-between gap-4 flex-wrap"
@@ -46173,7 +50151,7 @@ const clientLoadPlacementCommittee = () => {
 const clientPersistPlacementCommittee = (payload) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_PLACEMENT_COMMITTEE_STORAGE_KEY,
       JSON.stringify(payload)
     );
@@ -48288,7 +52266,7 @@ const clientLoadInvestmentCommittee = () => {
 const clientPersistInvestmentCommittee = (payload) => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
+    gsmPersistStorageKey(
       CLIENT_INVESTMENT_COMMITTEE_STORAGE_KEY,
       JSON.stringify(payload)
     );
@@ -53186,7 +57164,7 @@ const gsmClientLoadGrouped = () => {
 const gsmClientPersistGrouped = (items) => {
   if (typeof window === 'undefined') return false;
   try {
-    window.localStorage.setItem(GSM_CLIENT_GROUPED_KEY, JSON.stringify(items));
+    gsmPersistStorageKey(GSM_CLIENT_GROUPED_KEY, JSON.stringify(items));
     return true;
   } catch { return false; }
 };
@@ -60721,7 +64699,7 @@ function CRM({ go, openClient, devise = 'XOF' }) {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
-      window.localStorage.setItem(CRM_STORAGE_KEY, JSON.stringify(crmState));
+      gsmPersistStorageKey(CRM_STORAGE_KEY, JSON.stringify(crmState));
     } catch {
       // La maquette reste utilisable même si le stockage local est indisponible.
     }
@@ -61875,12 +65853,14 @@ export default function App() {
   const [reportOpen, setReportOpen] = useState({});
   const [siteDevise, setSiteDevise] = useState('XOF');
   const [dark, setDark] = useState(false);
+  const [clientDark, setClientDark] = useState(() => { try { return localStorage.getItem('gl-theme') === 'dark'; } catch { return false; } });
+  useEffect(() => { try { localStorage.setItem('gl-theme', clientDark ? 'dark' : 'light'); } catch {} }, [clientDark]);
   const [clientOrders, setClientOrders] = useState(gsmChatLoadClientOrders);
   const [chatRequests, setChatRequests] = useState(gsmChatLoad);
   const [chatAccessEnabled, setChatAccessEnabled] = useState(gsmChatLoadAccess);
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    try { window.localStorage.setItem(GSM_CHAT_CLIENT_ORDERS_STORAGE, JSON.stringify(clientOrders)); }
+    try { gsmPersistStorageKey(GSM_CHAT_CLIENT_ORDERS_STORAGE, JSON.stringify(clientOrders)); }
     catch { console.warn('[Chat Invest] Impossible de persister les ordres clients dans ce navigateur.'); }
   }, [clientOrders]);
   const [clientGroupedBatches, setClientGroupedBatches] = useState(gsmClientLoadGrouped);
@@ -61953,6 +65933,13 @@ export default function App() {
     try {
       const snapshot = await loadGsmOperationalSnapshot();
 
+      const hydrationEtat = await gsmHydratePersistentState(
+        snapshot?.persistentState ||
+          snapshot?.persistent_state ||
+          snapshot?.state ||
+          null
+      );
+
       if (Array.isArray(snapshot?.clients) && snapshot.clients.length > 0) {
         CLIENTS = snapshot.clients.map((client, index) =>
           cessionAttachNonListedPositions(client, index)
@@ -61969,6 +65956,15 @@ export default function App() {
       );
       setOperationalDbStatus('Connectée');
       setOperationalDbRevision((revision) => revision + 1);
+
+      if (!silent && hydrationEtat?.loaded > 0) {
+        setOperationalDbWriteMessage(
+          `${hydrationEtat.loaded} état(s) applicatif(s) rechargé(s) depuis ${
+            hydrationEtat.source === 'snapshot' ? 'le snapshot' : 'l’API'
+          }.`
+        );
+      }
+
       return snapshot;
     } catch (error) {
       console.warn('[GSM DB] Fallback sur les données locales :', error);
@@ -62101,7 +66097,7 @@ export default function App() {
   const persistWatchlist = (next) => {
     if (typeof window !== 'undefined') {
       try {
-        window.localStorage.setItem(
+        gsmPersistStorageKey(
           'afrimarket-static-watchlist-v1',
           JSON.stringify(next)
         );
@@ -62123,7 +66119,7 @@ export default function App() {
   const persistClientWatchlist = (next) => {
     if (typeof window !== 'undefined') {
       try {
-        window.localStorage.setItem(
+        gsmPersistStorageKey(
           'afrimarket-client-watchlist-v1',
           JSON.stringify(next)
         );
@@ -62414,13 +66410,13 @@ export default function App() {
     const error = gsmChatRequestValidation(request, clientOrders, clientGroupedBatches, chatRequests);
     if (error) return false;
     const next = [request, ...chatRequests];
-    try { if (typeof window !== 'undefined') window.localStorage.setItem(GSM_CHAT_INVEST_STORAGE, JSON.stringify(next)); }
+    try { if (typeof window !== 'undefined') gsmPersistStorageKey(GSM_CHAT_INVEST_STORAGE, JSON.stringify(next)); }
     catch { return false; }
     setChatRequests(next);
     return true;
   };
   const setChatAccess = (enabled) => {
-    try { if (typeof window !== 'undefined') window.localStorage.setItem(GSM_CHAT_ACCESS_STORAGE, enabled ? 'enabled' : 'disabled'); }
+    try { if (typeof window !== 'undefined') gsmPersistStorageKey(GSM_CHAT_ACCESS_STORAGE, enabled ? 'enabled' : 'disabled'); }
     catch { return false; }
     setChatAccessEnabled(enabled);
     return true;
@@ -62442,7 +66438,7 @@ export default function App() {
       prix: type === 'modification' ? Number(change.prix) : null, at: gsmChatDate(),
     } }, `demande_${type}`, 'Client (simulation)', 'Demande à examiner par la SGI.');
     const next = chatRequests.map((r) => r.reference === reference ? nextRequest : r);
-    try { if (typeof window !== 'undefined') window.localStorage.setItem(GSM_CHAT_INVEST_STORAGE, JSON.stringify(next)); }
+    try { if (typeof window !== 'undefined') gsmPersistStorageKey(GSM_CHAT_INVEST_STORAGE, JSON.stringify(next)); }
     catch { return { message: 'Stockage indisponible : demande non enregistrée.' }; }
     setChatRequests(next);
     return { message: `Demande de ${type} ${reference} transmise à la SGI.` };
@@ -62561,7 +66557,7 @@ export default function App() {
     );
     const nextRequests = chatRequests.map((r) => r.reference === reference ? nextRequest : r);
     // Le registre est enregistré avant que les interfaces client / SGI ne soient actualisées.
-    try { if (typeof window !== 'undefined') window.localStorage.setItem(GSM_CHAT_INVEST_STORAGE, JSON.stringify(nextRequests)); }
+    try { if (typeof window !== 'undefined') gsmPersistStorageKey(GSM_CHAT_INVEST_STORAGE, JSON.stringify(nextRequests)); }
     catch { throw new Error('Stockage local indisponible. Aucune transition enregistrée.'); }
     if (action === 'accepter') {
       setClientOrders((current) => [{
@@ -62642,10 +66638,249 @@ export default function App() {
           minHeight: '100vh',
           overflowX: 'clip',
           ...F_BODY,
-          filter: dark ? 'invert(1) hue-rotate(180deg)' : 'none',
+          filter: workspace === 'gestionnaire' && dark ? 'invert(1) hue-rotate(180deg)' : 'none',
         }}
       >
         <style>{FONTS}</style>
+        <style>{`.gl-dark { background:#101827; color:#E7EDF7; color-scheme:dark; }
+.gl-dark .bg-white,.gl-dark input,.gl-dark select,.gl-dark textarea { background-color:#192538 !important; color:#E7EDF7; border-color:#3A4B63 !important; }
+.gl-dark .text-gray-500,.gl-dark .text-slate-500 { color:#B6C3D6 !important; }
+.gl-dark input::placeholder,.gl-dark textarea::placeholder { color:#A8B6CA; }
+.gl-dark .recharts-cartesian-axis-tick-value { fill:#B6C3D6; }
+.gl-dark .recharts-cartesian-grid line { stroke:#34445B; }
+.gl-dark [style*="background: rgb(245, 246, 249)"],.gl-dark [style*="background-color: rgb(245, 246, 249)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(245, 246, 249)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 255, 255)"],.gl-dark [style*="background-color: rgb(255, 255, 255)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(255, 255, 255)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(231, 233, 239)"],.gl-dark [style*="background-color: rgb(231, 233, 239)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(231, 233, 239)"]{border-color:#3A4B63 !important;}
+.gl-dark [style^="color: rgb(139, 147, 167)"],.gl-dark [style*="; color: rgb(139, 147, 167)"]{color:#E7EDF7 !important;}
+.gl-dark [style*="background: rgb(238, 240, 244)"],.gl-dark [style*="background-color: rgb(238, 240, 244)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 240, 244)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(250, 250, 252)"],.gl-dark [style*="background-color: rgb(250, 250, 252)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(250, 250, 252)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(252, 252, 253)"],.gl-dark [style*="background-color: rgb(252, 252, 253)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(252, 252, 253)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(228, 245, 239)"],.gl-dark [style*="background-color: rgb(228, 245, 239)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(228, 245, 239)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(251, 241, 221)"],.gl-dark [style*="background-color: rgb(251, 241, 221)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(251, 241, 221)"]{border-color:#3A4B63 !important;}
+.gl-dark [style^="color: rgb(138, 106, 22)"],.gl-dark [style*="; color: rgb(138, 106, 22)"]{color:#FF9B91 !important;}
+.gl-dark [style*="background: rgb(251, 247, 238)"],.gl-dark [style*="background-color: rgb(251, 247, 238)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(251, 247, 238)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(240, 241, 245)"],.gl-dark [style*="background-color: rgb(240, 241, 245)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(240, 241, 245)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 241, 255)"],.gl-dark [style*="background-color: rgb(238, 241, 255)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 241, 255)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(241, 242, 245)"],.gl-dark [style*="background-color: rgb(241, 242, 245)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(251, 233, 231)"],.gl-dark [style*="background-color: rgb(251, 233, 231)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(251, 233, 231)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(233, 236, 245)"],.gl-dark [style*="background-color: rgb(233, 236, 245)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(233, 236, 245)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(234, 248, 243)"],.gl-dark [style*="background-color: rgb(234, 248, 243)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(234, 248, 243)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(247, 248, 251)"],.gl-dark [style*="background-color: rgb(247, 248, 251)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(247, 248, 251)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(234, 247, 242)"],.gl-dark [style*="background-color: rgb(234, 247, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(234, 247, 242)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 240, 238)"],.gl-dark [style*="background-color: rgb(255, 240, 238)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 240, 238)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(247, 249, 253)"],.gl-dark [style*="background-color: rgb(247, 249, 253)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(247, 249, 253)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 248, 233)"],.gl-dark [style*="background-color: rgb(255, 248, 233)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 248, 233)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(241, 243, 247)"],.gl-dark [style*="background-color: rgb(241, 243, 247)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(247, 248, 250)"],.gl-dark [style*="background-color: rgb(247, 248, 250)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(247, 248, 250)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(241, 250, 246)"],.gl-dark [style*="background-color: rgb(241, 250, 246)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(241, 250, 246)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 248, 247)"],.gl-dark [style*="background-color: rgb(255, 248, 247)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(255, 248, 247)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(244, 246, 255)"],.gl-dark [style*="background-color: rgb(244, 246, 255)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(244, 246, 255)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(236, 238, 243)"],.gl-dark [style*="background-color: rgb(236, 238, 243)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(236, 238, 243)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(217, 225, 239)"],.gl-dark [style*="background-color: rgb(217, 225, 239)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(217, 225, 239)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(252, 253, 255)"],.gl-dark [style*="background-color: rgb(252, 253, 255)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(255, 244, 241)"],.gl-dark [style*="background-color: rgb(255, 244, 241)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 244, 241)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(239, 248, 245)"],.gl-dark [style*="background-color: rgb(239, 248, 245)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(239, 248, 245)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 252, 245)"],.gl-dark [style*="background-color: rgb(255, 252, 245)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(255, 252, 245)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="border-color: rgb(205, 233, 223)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="border-color: rgb(241, 207, 203)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(251, 254, 252)"],.gl-dark [style*="background-color: rgb(251, 254, 252)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(251, 254, 252)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 252, 252)"],.gl-dark [style*="background-color: rgb(255, 252, 252)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(253, 236, 234)"],.gl-dark [style*="background-color: rgb(253, 236, 234)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(253, 236, 234)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(250, 251, 253)"],.gl-dark [style*="background-color: rgb(250, 251, 253)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(250, 251, 253)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(215, 220, 230)"],.gl-dark [style*="background-color: rgb(215, 220, 230)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(255, 248, 237)"],.gl-dark [style*="background-color: rgb(255, 248, 237)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 248, 237)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 248, 246)"],.gl-dark [style*="background-color: rgb(255, 248, 246)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(255, 248, 246)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(242, 251, 247)"],.gl-dark [style*="background-color: rgb(242, 251, 247)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(242, 251, 247)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 242, 251)"],.gl-dark [style*="background-color: rgb(238, 242, 251)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 242, 251)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(216, 231, 223)"],.gl-dark [style*="background-color: rgb(216, 231, 223)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(255, 252, 251)"],.gl-dark [style*="background-color: rgb(255, 252, 251)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(255, 240, 236)"],.gl-dark [style*="background-color: rgb(255, 240, 236)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(239, 243, 251)"],.gl-dark [style*="background-color: rgb(239, 243, 251)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(239, 243, 251)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(216, 223, 239)"],.gl-dark [style*="background-color: rgb(216, 223, 239)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(216, 223, 239)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(245, 247, 255)"],.gl-dark [style*="background-color: rgb(245, 247, 255)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(245, 247, 255)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 249, 237)"],.gl-dark [style*="background-color: rgb(255, 249, 237)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 249, 237)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 244, 255)"],.gl-dark [style*="background-color: rgb(238, 244, 255)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 244, 255)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(242, 244, 248)"],.gl-dark [style*="background-color: rgb(242, 244, 248)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(242, 244, 248)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 246, 243)"],.gl-dark [style*="background-color: rgb(255, 246, 243)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(201, 213, 234)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(251, 252, 255)"],.gl-dark [style*="background-color: rgb(251, 252, 255)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(220, 227, 241)"],.gl-dark [style*="background-color: rgb(220, 227, 241)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(250, 251, 254)"],.gl-dark [style*="background-color: rgb(250, 251, 254)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(255, 253, 248)"],.gl-dark [style*="background-color: rgb(255, 253, 248)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(255, 253, 248)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 252, 246)"],.gl-dark [style*="background-color: rgb(255, 252, 246)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(207, 233, 223)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(246, 251, 249)"],.gl-dark [style*="background-color: rgb(246, 251, 249)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(247, 247, 248)"],.gl-dark [style*="background-color: rgb(247, 247, 248)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(255, 252, 244)"],.gl-dark [style*="background-color: rgb(255, 252, 244)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 252, 244)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 244, 242)"],.gl-dark [style*="background-color: rgb(255, 244, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 244, 242)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(251, 252, 254)"],.gl-dark [style*="background-color: rgb(251, 252, 254)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(251, 252, 254)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(230, 232, 237)"],.gl-dark [style*="background-color: rgb(230, 232, 237)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(244, 251, 248)"],.gl-dark [style*="background-color: rgb(244, 251, 248)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(244, 251, 248)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(243, 246, 252)"],.gl-dark [style*="background-color: rgb(243, 246, 252)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(243, 246, 252)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 241, 247)"],.gl-dark [style*="background-color: rgb(238, 241, 247)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 241, 247)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 243, 241)"],.gl-dark [style*="background-color: rgb(255, 243, 241)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(217, 223, 239)"],.gl-dark [style*="background-color: rgb(217, 223, 239)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(221, 243, 234)"],.gl-dark [style*="background-color: rgb(221, 243, 234)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(243, 244, 246)"],.gl-dark [style*="background-color: rgb(243, 244, 246)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(253, 238, 238)"],.gl-dark [style*="background-color: rgb(253, 238, 238)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(241, 243, 246)"],.gl-dark [style*="background-color: rgb(241, 243, 246)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(241, 243, 246)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(227, 230, 236)"],.gl-dark [style*="background-color: rgb(227, 230, 236)"]{background-color:#24344A !important;}
+.gl-dark [style^="color: rgb(24, 34, 53)"],.gl-dark [style*="; color: rgb(24, 34, 53)"]{color:#E7EDF7 !important;}
+.gl-dark [style^="color: rgb(15, 27, 51)"],.gl-dark [style*="; color: rgb(15, 27, 51)"]{color:#E7EDF7 !important;}
+.gl-dark [style*="border-color: rgb(209, 213, 219)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 242, 247)"],.gl-dark [style*="background-color: rgb(238, 242, 247)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 242, 247)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(229, 231, 235)"],.gl-dark [style*="background-color: rgb(229, 231, 235)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(229, 231, 235)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 248, 231)"],.gl-dark [style*="background-color: rgb(255, 248, 231)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 248, 231)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(246, 248, 252)"],.gl-dark [style*="background-color: rgb(246, 248, 252)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(246, 248, 252)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(237, 244, 241)"],.gl-dark [style*="background-color: rgb(237, 244, 241)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(237, 240, 246)"],.gl-dark [style*="background-color: rgb(237, 240, 246)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(232, 235, 242)"],.gl-dark [style*="background-color: rgb(232, 235, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(232, 235, 242)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(235, 238, 244)"],.gl-dark [style*="background-color: rgb(235, 238, 244)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(232, 236, 242)"],.gl-dark [style*="background-color: rgb(232, 236, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(252, 253, 254)"],.gl-dark [style*="background-color: rgb(252, 253, 254)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(238, 248, 244)"],.gl-dark [style*="background-color: rgb(238, 248, 244)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(244, 246, 251)"],.gl-dark [style*="background-color: rgb(244, 246, 251)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(244, 246, 251)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="border-color: rgb(191, 230, 217)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 249, 242)"],.gl-dark [style*="background-color: rgb(255, 249, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(241, 197, 191)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 250, 246)"],.gl-dark [style*="background-color: rgb(238, 250, 246)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 250, 246)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 240, 237)"],.gl-dark [style*="background-color: rgb(255, 240, 237)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 240, 237)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 247, 245)"],.gl-dark [style*="background-color: rgb(255, 247, 245)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(255, 247, 245)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(238, 242, 248)"],.gl-dark [style*="background-color: rgb(238, 242, 248)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 242, 248)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(242, 245, 250)"],.gl-dark [style*="background-color: rgb(242, 245, 250)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(238, 249, 245)"],.gl-dark [style*="background-color: rgb(238, 249, 245)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(238, 249, 245)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(255, 242, 240)"],.gl-dark [style*="background-color: rgb(255, 242, 240)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(255, 242, 240)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(216, 222, 232)"],.gl-dark [style*="background-color: rgb(216, 222, 232)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(241, 244, 248)"],.gl-dark [style*="background-color: rgb(241, 244, 248)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(248, 245, 237)"],.gl-dark [style*="background-color: rgb(248, 245, 237)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(243, 246, 251)"],.gl-dark [style*="background-color: rgb(243, 246, 251)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(243, 246, 251)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="border-color: rgb(199, 203, 212)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(244, 247, 251)"],.gl-dark [style*="background-color: rgb(244, 247, 251)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(244, 247, 251)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(245, 246, 249)"],.gl-dark [style*="background-color: rgb(245, 246, 249)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(243, 251, 248)"],.gl-dark [style*="background-color: rgb(243, 251, 248)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(255, 251, 241)"],.gl-dark [style*="background-color: rgb(255, 251, 241)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(247, 249, 252)"],.gl-dark [style*="background-color: rgb(247, 249, 252)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(247, 249, 252)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(232, 237, 243)"],.gl-dark [style*="background-color: rgb(232, 237, 243)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(232, 237, 243)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(231, 235, 242)"],.gl-dark [style*="background-color: rgb(231, 235, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(215, 225, 236)"],.gl-dark [style*="background-color: rgb(215, 225, 236)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(245, 248, 252)"],.gl-dark [style*="background-color: rgb(245, 248, 252)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(220, 239, 232)"],.gl-dark [style*="background-color: rgb(220, 239, 232)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(220, 239, 232)"]{border-color:#3A4B63 !important;}
+.gl-dark [style^="color: rgb(128, 83, 11)"],.gl-dark [style*="; color: rgb(128, 83, 11)"]{color:#FF9B91 !important;}
+.gl-dark [style*="background: rgb(242, 246, 252)"],.gl-dark [style*="background-color: rgb(242, 246, 252)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(242, 246, 252)"]{border-color:#3A4B63 !important;}
+.gl-dark [style*="background: rgb(241, 248, 245)"],.gl-dark [style*="background-color: rgb(241, 248, 245)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(245, 247, 250)"],.gl-dark [style*="background-color: rgb(245, 247, 250)"]{background-color:#192538 !important;}
+.gl-dark [style*="border-color: rgb(245, 247, 250)"]{border-color:#3A4B63 !important;}
+.gl-dark [style^="color: rgb(104, 76, 19)"],.gl-dark [style*="; color: rgb(104, 76, 19)"]{color:#FF9B91 !important;}
+.gl-dark [style*="background: rgb(238, 242, 250)"],.gl-dark [style*="background-color: rgb(238, 242, 250)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(232, 236, 244)"],.gl-dark [style*="background-color: rgb(232, 236, 244)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(255, 247, 246)"],.gl-dark [style*="background-color: rgb(255, 247, 246)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(255, 251, 242)"],.gl-dark [style*="background-color: rgb(255, 251, 242)"]{background-color:#24344A !important;}
+.gl-dark [style*="background: rgb(245, 252, 249)"],.gl-dark [style*="background-color: rgb(245, 252, 249)"]{background-color:#192538 !important;}
+.gl-dark [style*="background: rgb(243, 245, 250)"],.gl-dark [style*="background-color: rgb(243, 245, 250)"]{background-color:#24344A !important;}
+.gl-dark [style*="border-color: rgb(199, 206, 227)"]{border-color:#3A4B63 !important;}
+.gl-dark [style^="color: rgb(16, 24, 39)"],.gl-dark [style*="; color: rgb(16, 24, 39)"],.gl-dark [style*=";color: rgb(16, 24, 39)"] { color:#E7EDF7 !important; }
+.gl-dark [style^="color: rgb(15, 27, 51)"],.gl-dark [style*="; color: rgb(15, 27, 51)"],.gl-dark [style*=";color: rgb(15, 27, 51)"] { color:#E7EDF7 !important; }
+.gl-dark [style^="color: rgb(22, 38, 74)"],.gl-dark [style*="; color: rgb(22, 38, 74)"],.gl-dark [style*=";color: rgb(22, 38, 74)"] { color:#E7EDF7 !important; }
+.gl-dark [style^="color: rgb(0, 0, 0)"],.gl-dark [style*="; color: rgb(0, 0, 0)"],.gl-dark [style*=";color: rgb(0, 0, 0)"] { color:#E7EDF7 !important; }
+.gl-dark [style^="color: rgb(91, 100, 116)"],.gl-dark [style*="; color: rgb(91, 100, 116)"],.gl-dark [style*=";color: rgb(91, 100, 116)"] { color:#B6C3D6 !important; }
+.gl-dark [style^="color: rgb(139, 147, 167)"],.gl-dark [style*="; color: rgb(139, 147, 167)"],.gl-dark [style*=";color: rgb(139, 147, 167)"] { color:#B6C3D6 !important; }
+.gl-dark [style^="color: rgb(62, 92, 199)"],.gl-dark [style*="; color: rgb(62, 92, 199)"],.gl-dark [style*=";color: rgb(62, 92, 199)"] { color:#A9BAFF !important; }
+.gl-dark [style^="color: rgb(30, 156, 119)"],.gl-dark [style*="; color: rgb(30, 156, 119)"],.gl-dark [style*=";color: rgb(30, 156, 119)"] { color:#75DFC1 !important; }
+.gl-dark [style^="color: rgb(214, 86, 74)"],.gl-dark [style*="; color: rgb(214, 86, 74)"],.gl-dark [style*=";color: rgb(214, 86, 74)"] { color:#FF9B91 !important; }
+.gl-dark [style^="color: rgb(201, 150, 47)"],.gl-dark [style*="; color: rgb(201, 150, 47)"],.gl-dark [style*=";color: rgb(201, 150, 47)"] { color:#F2CB75 !important; }
+.gl-dark [style^="color: rgb(138, 106, 22)"],.gl-dark [style*="; color: rgb(138, 106, 22)"],.gl-dark [style*=";color: rgb(138, 106, 22)"] { color:#F2CB75 !important; }
+.gl-dark [style^="color: rgb(128, 83, 11)"],.gl-dark [style*="; color: rgb(128, 83, 11)"],.gl-dark [style*=";color: rgb(128, 83, 11)"] { color:#F2CB75 !important; }
+.gl-dark [style^="color: rgb(104, 76, 19)"],.gl-dark [style*="; color: rgb(104, 76, 19)"],.gl-dark [style*=";color: rgb(104, 76, 19)"] { color:#F2CB75 !important; }
+.gl-dark [style^="color: rgb(117, 84, 12)"],.gl-dark [style*="; color: rgb(117, 84, 12)"],.gl-dark [style*=";color: rgb(117, 84, 12)"] { color:#F2CB75 !important; }
+.gl-dark [style^="color: rgb(164, 119, 27)"],.gl-dark [style*="; color: rgb(164, 119, 27)"],.gl-dark [style*=";color: rgb(164, 119, 27)"] { color:#F2CB75 !important; }
+.gl-dark [style^="color: rgb(19, 121, 91)"],.gl-dark [style*="; color: rgb(19, 121, 91)"],.gl-dark [style*=";color: rgb(19, 121, 91)"] { color:#75DFC1 !important; }
+.gl-dark [style^="color: rgb(22, 108, 83)"],.gl-dark [style*="; color: rgb(22, 108, 83)"],.gl-dark [style*=";color: rgb(22, 108, 83)"] { color:#75DFC1 !important; }
+.gl-dark [style^="color: rgb(124, 135, 168)"],.gl-dark [style*="; color: rgb(124, 135, 168)"],.gl-dark [style*=";color: rgb(124, 135, 168)"] { color:#B6C3D6 !important; }
+.gl-dark svg text[fill="#101827" i],.gl-dark svg tspan[fill="#101827" i] { fill:#E7EDF7 !important; }
+.gl-dark svg text[fill="#0F1B33" i],.gl-dark svg tspan[fill="#0F1B33" i] { fill:#E7EDF7 !important; }
+.gl-dark svg text[fill="#16264A" i],.gl-dark svg tspan[fill="#16264A" i] { fill:#E7EDF7 !important; }
+.gl-dark svg text[fill="#000000" i],.gl-dark svg tspan[fill="#000000" i] { fill:#E7EDF7 !important; }
+.gl-dark svg text[fill="#5B6474" i],.gl-dark svg tspan[fill="#5B6474" i] { fill:#B6C3D6 !important; }
+.gl-dark svg text[fill="#8B93A7" i],.gl-dark svg tspan[fill="#8B93A7" i] { fill:#B6C3D6 !important; }
+.gl-dark svg text[stroke="#101827" i],.gl-dark svg tspan[stroke="#101827" i] { stroke:#E7EDF7 !important; }
+.gl-dark svg text[stroke="#0F1B33" i],.gl-dark svg tspan[stroke="#0F1B33" i] { stroke:#E7EDF7 !important; }
+.gl-dark svg text[stroke="#16264A" i],.gl-dark svg tspan[stroke="#16264A" i] { stroke:#E7EDF7 !important; }
+.gl-dark svg text[stroke="#000000" i],.gl-dark svg tspan[stroke="#000000" i] { stroke:#E7EDF7 !important; }
+.gl-dark svg text[stroke="#5B6474" i],.gl-dark svg tspan[stroke="#5B6474" i] { stroke:#B6C3D6 !important; }
+.gl-dark svg text[stroke="#8B93A7" i],.gl-dark svg tspan[stroke="#8B93A7" i] { stroke:#B6C3D6 !important; }
+.gl-dark [style^="color: black"],.gl-dark [style*="; color: black"],.gl-dark .text-black,.gl-dark .text-gray-900,.gl-dark .text-gray-800,.gl-dark .text-gray-700,.gl-dark .text-slate-900,.gl-dark .text-slate-800,.gl-dark .text-slate-700 {color:#E7EDF7 !important;}
+.gl-dark .text-gray-600,.gl-dark .text-slate-600 {color:#B6C3D6 !important;}
+.gl-dark input,.gl-dark select,.gl-dark textarea {color:#E7EDF7 !important;}
+.gl-dark svg .recharts-text {fill:#B6C3D6 !important;}
+.gl-dark .recharts-default-tooltip {background:#192538 !important; border-color:#3A4B63 !important; color:#E7EDF7 !important;}
+.gl-dark [hidden] { display:none !important; }`}</style>
         <div className="flex">
           <aside
             className="w-64 shrink-0 h-screen p-5 sticky top-0 overflow-y-auto"
@@ -62924,7 +67159,8 @@ export default function App() {
             </div>
           </aside>
 
-          <main className="flex-1 p-8 min-w-0 overflow-x-hidden">
+          <main className={`flex-1 p-8 min-w-0 overflow-x-hidden ${workspace === 'client' && clientDark ? 'gl-dark' : ''}`}>
+            {workspace === 'client' && <div className="flex justify-end mb-4"><button type="button" aria-pressed={clientDark} onClick={()=>setClientDark(v=>!v)} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border text-xs font-semibold" style={{background:C.card,borderColor:C.line,color:C.ink}}>{clientDark?<Sun size={16}/>:<Moon size={16}/>} {clientDark?'Mode clair':'Mode sombre'}</button></div>}
             {workspace === 'gestionnaire' && (
               <>
                 {screen === 'accueil' && (
@@ -62944,6 +67180,7 @@ export default function App() {
                     openClient={openClient}
                     initialFilter={ctx.filtre}
                     adminRequestId={ctx.adminRequestId}
+                    groupedDrafts={groupedDrafts}
                   />
                 )}
                 {screen === 'crm' && (
@@ -62959,6 +67196,7 @@ export default function App() {
                     go={go}
                     reportOpen={reportOpen}
                     onGenerateReport={report}
+                    groupedDrafts={groupedDrafts}
                   />
                 )}
                 {screen === 'ordres-groupes' && (
