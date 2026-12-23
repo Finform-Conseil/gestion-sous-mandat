@@ -733,7 +733,11 @@ const normalizeGsmPortfolioReportingPayload = (payload, client) => {
       );
       if (!date) return null;
 
-      const quantity = gsmReportNumber(item.quantity, item.qte, item.qty);
+      const status = String(item.execution_status ?? item.status ?? item.statut ?? '').toLowerCase();
+      const explicitFilled = item.executed_quantity ?? item.filled_quantity ?? item.quantite_executee ?? item.qteExecutee;
+      if (explicitFilled == null && /pending|open|submitted|draft|cancel|annul|en attente|brouillon|non exécut|partiel|partial|rejet|reject|en cours/.test(status)) return null;
+      const quantity = gsmReportNumber(explicitFilled, item.quantity, item.qte, item.qty);
+      if (!(quantity > 0)) return null;
       const price = gsmReportNumber(item.price, item.prix, item.execution_price);
       const grossAmount = gsmReportNumber(
         item.gross_amount,
@@ -755,6 +759,7 @@ const normalizeGsmPortfolioReportingPayload = (payload, client) => {
       const side = gsmReportNormalizeTradeSide(
         item.side ?? item.sens ?? item.trade_side
       );
+      if (!['Achat', 'Vente'].includes(side)) return null;
       const netAmount = gsmReportNumber(
         item.net_amount,
         item.montant_net,
@@ -777,6 +782,7 @@ const normalizeGsmPortfolioReportingPayload = (payload, client) => {
         devise: item.currency ?? item.devise ?? client.devise,
         date: gsmReportFormatFrDate(date),
         dateOperation: date,
+        depotId: item.deposit_id ?? item.depot_id ?? null,
         simule: false,
         calcul: {
           montantBrut: grossAmount,
@@ -16732,6 +16738,202 @@ const buildSituationDepuisOuverture = (client) => {
   };
 };
 
+/* Rapport GSM : les deux blocs lisent le même journal daté.
+ * Les réservations ne sont pas des exécutions. Les revenus futurs et impayés
+ * ne sont pas crédités au compte espèces. Aucune donnée de démo ne complète l'API.
+ */
+const gsmReportValue = (value) =>
+  value != null && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null;
+
+const gsmReportTradeValue = (avis, key, devise) =>
+  convertCurrency(Number(avis.calcul?.[key] || 0), avis.devise || devise, devise);
+
+const gsmReportGroupedTrades = (impact, client) => {
+  const trades = new Map();
+  for (const ligne of impact?.lignes || []) {
+    for (const execution of ligne.executions || []) {
+      const dateOperation = execution.at ? new Date(execution.at) : null;
+      const qte = Number(execution.quantite), prix = Number(execution.prix);
+      if (!dateOperation || !Number.isFinite(dateOperation.getTime()) ||
+          !Number.isInteger(qte) || qte <= 0 || !(prix > 0)) continue;
+      const sens = ligne.direction === 'cession' ? 'Vente' : 'Achat';
+      const montantBrut = qte * prix;
+      const id = ['GROUPE', ligne.lotId, ligne.id, execution.executionId].join(':');
+      // Le moteur des ordres groupés simule les exécutions hors frais.
+      trades.set(id, {
+        id, client: client.nom, titre: ligne.titre, marche: ligne.marche || client.marche,
+        devise: ligne.devise || client.devise, sens, qte, prix,
+        dateOperation, date: gsmReportFormatFrDate(dateOperation),
+        simule: true, source: 'Exécution simulée groupée (hors frais)',
+        calcul: { montantBrut, totalFrais: 0, montantDebite: sens === 'Achat' ? montantBrut : 0,
+          montantCredite: sens === 'Vente' ? montantBrut : 0 },
+      });
+    }
+  }
+  return [...trades.values()];
+};
+
+// Rapprochement indicatif FIFO : un achat ne peut financer deux dépôts.
+const gsmReportAllocateDeposits = (movements, trades, devise, simulated) => {
+  const result = new Map();
+  const events = [
+    ...movements.map(m => ({ date: m.date, priority: m.type === 'Dépôt' ? 0 : 1, movement: m })),
+    ...trades.filter(t => t.sens === 'Achat').map(t => ({ date: t.dateOperation, priority: 2, trade: t })),
+  ].sort((a,b) => a.date - b.date || a.priority - b.priority);
+  const queue = [];
+  for (const event of events) {
+    if (event.movement?.type === 'Dépôt') {
+      const m = event.movement, amount = convertCurrency(m.montant, m.devise || devise, devise);
+      if (!(amount > 0)) continue;
+      const item = { id: m.id, amount, remaining: amount, invested: 0, date: null };
+      queue.push(item);
+      result.set(m.id, item);
+      continue;
+    }
+    const isPurchase = Boolean(event.trade);
+    let available = isPurchase
+      ? gsmReportTradeValue(event.trade, 'montantBrut', devise)
+      : convertCurrency(event.movement.montant, event.movement.devise || devise, devise);
+    if (!(available > 0)) continue;
+    // Un lien explicite dépôt/exécution est prioritaire sur le FIFO.
+    const candidates = isPurchase && event.trade.depotId
+      ? queue.filter(item=>String(item.id)===String(event.trade.depotId))
+      : queue;
+    for (const item of candidates) {
+      const used = Math.min(item.remaining, available);
+      item.remaining -= used;
+      available -= used;
+      if (isPurchase) {
+        item.invested += used;
+        if (!item.date && item.invested + 1e-7 >= item.amount * 0.95) item.date = event.date;
+      }
+      if (available <= 1e-7) break;
+    }
+  }
+  return new Map(movements.filter(m => m.type === 'Dépôt').map(m => {
+    const item = result.get(m.id);
+    const pct = item ? Math.min(100, item.invested / item.amount * 100) : 0;
+    return [m.id, { date: item?.date || null, pourcentage: pct,
+      statut: item?.date ? (simulated ? 'Simulé' : 'Rapproché') : pct > 0 ? 'Partiellement investi' : 'Non rapproché',
+      source: simulated ? 'Achats simulés · lien au dépôt ou FIFO' : 'Achats exécutés documentés · lien au dépôt ou FIFO indicatif',
+      montantInvesti: item?.invested || 0 }];
+  }));
+};
+
+const gsmReportCashSummary = ({client, movements, trades, operatingFees, grouped, baseTrades, priorGroupedTrades, apiData, simulated, sourceAvailable}) => {
+  const devise = client.devise;
+  const sumMovements = type => movements.filter(m=>m.type===type).reduce((s,m)=>s+convertCurrency(m.montant,m.devise||devise,devise),0);
+  const sumTrades = (list,side,key) => list.filter(t=>t.sens===side).reduce((s,t)=>s+gsmReportTradeValue(t,key,devise),0);
+  const depots = sumMovements('Dépôt'), retraits = sumMovements('Retrait');
+  const achats = sumTrades(trades,'Achat','montantBrut');
+  const ventes = sumTrades(trades,'Vente','montantBrut');
+  const debits = sumTrades(trades,'Achat','montantDebite');
+  const credits = sumTrades(trades,'Vente','montantCredite');
+  const frais = trades.reduce((s,t)=>s+gsmReportTradeValue(t,'totalFrais',devise),0);
+  const delta = depots - retraits + credits - debits - (operatingFees ?? 0);
+  const raw = apiData?.raw || {};
+  const cash = raw.cash_summary || raw.cash_balances || raw.cash_account || raw.cash || {};
+  const inCurrency = v => {
+    const amount=gsmReportValue(v);
+    return amount==null ? null : gsmReportValue(convertCurrency(amount,cash.currency||cash.devise||devise,devise));
+  };
+  let opening = null, closing = null, reserved = null, available = null, variance = null;
+  if (simulated) {
+    const reference = gsmEstimatedCash(client).amount;
+    // La liquidité de la fiche est une estimation courante avant les ordres
+    // groupés. Reconstituer le début de période, sans ajouter deux fois les flux.
+    const baseDelta = depots-retraits+sumTrades(baseTrades,'Vente','montantCredite')-
+      sumTrades(baseTrades,'Achat','montantDebite')-(operatingFees??0);
+    const events = [
+      ...movements.map(m=>({date:m.date, order:m.type==='Dépôt'?0:2, delta:(m.type==='Dépôt'?1:-1)*convertCurrency(m.montant,m.devise||devise,devise)})),
+      ...baseTrades.map(t=>({date:t.dateOperation,order:1,delta:t.sens==='Achat'?-gsmReportTradeValue(t,'montantDebite',devise):gsmReportTradeValue(t,'montantCredite',devise)})),
+    ].sort((a,b)=>a.date-b.date||a.order-b.order);
+    let running=0, min=0;
+    for (const event of events) { running+=event.delta; min=Math.min(min,running); }
+    min=Math.min(min,running-(operatingFees??0));
+    const priorDelta=sumTrades(priorGroupedTrades,'Vente','montantCredite')-sumTrades(priorGroupedTrades,'Achat','montantDebite');
+    opening=Math.max(0,-min,reference==null?0:reference-baseDelta)+priorDelta;
+    closing=opening+delta;
+    reserved=Number(grouped?.enCoursInvestissement||0);
+    available=Math.max(0,closing-reserved);
+  } else if (sourceAvailable) {
+    opening=inCurrency(cash.opening_balance ?? cash.opening_cash ?? raw.opening_cash);
+    closing=inCurrency(cash.closing_balance ?? cash.closing_cash ?? raw.closing_cash);
+    reserved=inCurrency(cash.reserved_cash ?? cash.reserved_balance ?? raw.reserved_cash);
+    available=inCurrency(cash.available_cash ?? cash.available_balance ?? raw.available_cash);
+    // Les autres écritures (coupons encaissés, change, etc.) ne sont pas
+    // présumées nulles : le solde réel fourni reste la référence.
+    if(opening!=null && closing!=null) variance=closing-(opening+delta);
+    if(available==null && closing!=null && reserved!=null) available=Math.max(0,closing-reserved);
+  }
+  return {opening,closing,reserved,available,variance,depots,retraits,achats,ventes,
+    debits,credits,frais,operatingFees,delta, shortage:closing!=null&&reserved!=null?Math.max(0,reserved-closing):null};
+};
+
+// Compte titres de la même période : positions d'ouverture/fin documentées
+// ou mouvements effectivement exécutés ; aucune ligne vide de référence.
+const gsmReportTitleSummary = ({client,trades,baseTrades,priorGroupedTrades,grouped,apiData,simulated}) => {
+  const rows=new Map();
+  const ensure = (titre,marche,devise) => {
+    const key=JSON.stringify([marche||client.marche,titre,devise||client.devise]);
+    if(!rows.has(key)) rows.set(key,{key,titre,marche:marche||client.marche,devise:devise||client.devise,
+      buys:0,sells:0,opening:null,closing:null,reserved:null,available:null,baseVariation:0,priorVariation:0,source:'Mouvements exécutés'});
+    return rows.get(key);
+  };
+  const apply = (list,field) => list.forEach(t=>{
+    const row=ensure(t.titre,t.marche,t.devise);
+    if(field==='trades'){ if(t.sens==='Achat') row.buys+=t.qte; else if(t.sens==='Vente') row.sells+=t.qte; }
+    else row[field]+=t.sens==='Achat'?t.qte:-t.qte;
+  });
+  apply(trades,'trades');
+  if(simulated){
+    apply(baseTrades,'baseVariation');
+    // Les exécutions antérieures ne sont pas répétées sur la période.
+    apply(priorGroupedTrades,'priorVariation');
+    for(const p of grouped?.positionsTitres||[]){
+      if(p.ventesReserveesQte>0 || p.quantiteReference!=null){
+        const row=ensure(p.titre,p.marche,p.devise);
+        row.reserved=p.ventesReserveesQte||0;
+      }
+    }
+    for(const row of rows.values()){
+      const instrument=resolveMarketInstrument(row.titre,row.marche) || {nom:row.titre,marche:row.marche,devise:row.devise,cours:0};
+      const ref=gsmGroupedAvailableHolding(client,instrument);
+      row.reserved=row.reserved??0;
+      if(ref.amount!=null){
+        // Référence indicative hors simulation groupée. Une acquisition de démo
+        // peut établir une nouvelle position, sans quantité initiale négative.
+        row.opening=Math.max(0,ref.amount-row.baseVariation)+row.priorVariation;
+        row.closing=row.opening+row.buys-row.sells;
+        row.available=Math.max(0,row.closing-row.reserved);
+        row.source='Position reconstituée · simulation';
+      }else if(row.buys||row.sells){
+        row.source='Exécutions simulées · solde non déterminé';
+      }
+    }
+  }else{
+    const raw=apiData?.raw||{};
+    for(const [list,field] of [[raw.opening_positions,'opening'],[raw.closing_positions ?? raw.positions,'closing']]){
+      for(const p of Array.isArray(list)?list:[]){
+        const titre=p.instrument?.nom ?? p.instrument?.symbol ?? p.titre ?? p.symbol ?? p.nom ?? (typeof p.instrument==='string'?p.instrument:null);
+        const quantity=gsmReportValue(p.quantity??p.quantite??p.qte??p.titres);
+        const disponible=gsmReportValue(p.available_quantity??p.quantity_available??p.quantiteDisponible);
+        if(!titre || (quantity==null && disponible==null)) continue;
+        const row=ensure(titre,p.market??p.marche,p.currency??p.devise);
+        row[field]=quantity;
+        row.source='Position déclarée · API';
+        if(field==='closing'){
+          row.reserved=gsmReportValue(p.reserved_quantity??p.quantiteReservee??p.quantiteBloquee);
+          row.available=disponible;
+          if(row.available==null&&row.closing!=null&&row.reserved!=null) row.available=Math.max(0,row.closing-row.reserved);
+        }
+      }
+    }
+  }
+  return [...rows.values()].filter(r=>r.buys>0||r.sells>0||r.opening>0||r.closing>0||r.available>0)
+    .sort((a,b)=>a.titre.localeCompare(b.titre,'fr'));
+};
+
 function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedDrafts = [] }) {
   const [detailFluxOuvert, setDetailFluxOuvert] = useState(false);
   const [reportPeriod, setReportPeriod] = useState(
@@ -16895,7 +17097,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
         date: dateDansPeriode(0.54),
         montant: montantRetrait,
         devise: client.devise,
-        libelle: 'Retrait partiel après cession d’actifs',
+        libelle: 'Retrait partiel du client',
         source: 'Simulation maquette',
         simule: true,
       },
@@ -16918,13 +17120,14 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
       )
     : [];
 
-  const fluxPeriode = reportingApiDisponible
+  const fluxPeriode = (reportingApiDisponible
     ? fluxPeriodeApi
     : reportingSimulationAutorisee
     ? fluxPeriodeLocaux.length > 0
       ? fluxPeriodeLocaux
       : construireFluxDemoPeriode()
-    : [];
+    : []).filter(flux=>Number(flux.montant)>0 && Number(FX[flux.devise||client.devise])>0)
+    .map(flux=>({...flux, montant:convertCurrency(Number(flux.montant),flux.devise||client.devise,client.devise),devise:client.devise}));
 
   const fluxPeriodeSimules =
     !reportingApiDisponible && reportingSimulationAutorisee;
@@ -16941,85 +17144,6 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
   // dans le calcul de performance : ils ne créent ni gain ni perte de marché.
   const impactFluxSurEncoursPct =
     encoursDebutPeriode > 0 ? (fluxNetPeriode / encoursDebutPeriode) * 100 : 0;
-
-  const ajouterJoursOuvres = (dateInitiale, nombreJours) => {
-    const date = new Date(dateInitiale);
-    let restants = Math.max(0, Math.round(nombreJours || 0));
-    while (restants > 0) {
-      date.setDate(date.getDate() + 1);
-      if (date.getDay() !== 0 && date.getDay() !== 6) restants -= 1;
-    }
-    return date;
-  };
-
-  const avisClientChronologiques = reportingApiDisponible
-    ? reportingApiState.data.trades
-        .map((avis) => ({
-          ...avis,
-          dateOperation:
-            avis.dateOperation || gsmReportParseDate(avis.date),
-          calcul: avis.calcul || calculerAvis(avis),
-        }))
-        .filter((avis) => avis.dateOperation)
-        .sort((a, b) => a.dateOperation - b.dateOperation)
-    : AVIS.filter((avis) => avis.client === client.nom)
-        .map((avis) => ({
-          ...avis,
-          dateOperation: parseFR(avis.date),
-          calcul: calculerAvis(avis),
-        }))
-        .sort((a, b) => a.dateOperation - b.dateOperation);
-
-  const dateInvestissement95Pourcent = (depot) => {
-    if (depot.investment95Date) {
-      return {
-        date: depot.investment95Date,
-        source: depot.source || 'API opérationnelle',
-        statut: depot.investment95Status || 'Observé',
-        pourcentage: 95,
-      };
-    }
-
-    const cible = Number(depot.montant || 0) * 0.95;
-    let cumulInvesti = 0;
-
-    for (const avis of avisClientChronologiques) {
-      if (
-        avis.sens !== 'Achat' ||
-        avis.dateOperation < depot.date ||
-        avis.dateOperation > plageRapport.fin
-      ) {
-        continue;
-      }
-
-      cumulInvesti += convertCurrency(
-        Number(avis.calcul?.montantBrut || 0),
-        avis.devise || client.devise,
-        client.devise
-      );
-
-      if (cumulInvesti >= cible) {
-        return {
-          date: avis.dateOperation,
-          source: 'Avis d’opéré',
-          statut: 'Observé',
-          pourcentage: 95,
-        };
-      }
-    }
-
-    // Les données de démonstration ne relient pas toujours chaque dépôt à ses
-    // ordres d'investissement. Dans ce cas, afficher une estimation clairement
-    // identifiée plutôt que d'inventer une exécution réelle.
-    const delaiEstime =
-      2 + (liquidityHistorySeed(`${client.id}-${depot.id}-95`) % 6);
-    return {
-      date: ajouterJoursOuvres(depot.date, delaiEstime),
-      source: 'Estimation maquette',
-      statut: 'Estimé',
-      pourcentage: 95,
-    };
-  };
 
   const scenarioSansRetrait = (retrait) => {
     const retraitsMontant = Number(retrait.montant || 0);
@@ -17074,7 +17198,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
 
     const ventesAssociees = avisClientChronologiques
       .filter((avis) => {
-        if (avis.sens !== 'Vente') return false;
+        if (avis.sens !== 'Vente' || avis.dateOperation > retrait.date) return false;
         const ecartJours = Math.abs(
           (avis.dateOperation.getTime() - retrait.date.getTime()) / 86_400_000
         );
@@ -17247,6 +17371,83 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
     };
   };
 
+  // Ordres groupés : uniquement dans le scénario de démonstration. Les
+  // exécutions locales et les écritures réelles de l'API ne sont jamais cumulées.
+  const reportingSimulationActive = !reportingApiDisponible && reportingSimulationAutorisee;
+  const groupedReport = reportingSimulationActive
+    ? gsmGroupedLiquidityImpactForPortfolio(client, groupedDrafts)
+    : null;
+  const groupedTrades = gsmReportGroupedTrades(groupedReport, client);
+  const tradeInPeriod = avis => avis.dateOperation >= plageRapport.debut && avis.dateOperation <= plageRapport.fin;
+  const groupedTradesPeriode = groupedTrades.filter(tradeInPeriod);
+  const groupedTradesAvant = groupedTrades.filter(t=>t.dateOperation < plageRapport.debut);
+  const avisPeriodeLocaux = AVIS.filter(avis=>avis.client === client.nom)
+    .map(avis=>({...avis,dateOperation:parseFR(avis.date),calcul:calculerAvis(avis),simule:true,source:'Avis de démonstration'}))
+    .filter(tradeInPeriod);
+
+  // Une même maquette produit ses achats à partir des dépôts de la période.
+  // Quantités entières, cours du référentiel de démonstration et frais explicites.
+  // Aucun achat n'est antidaté, et aucun dépôt n'est présenté comme investi
+  // sans une exécution figurant également dans les comptes et les coûts.
+  const construireAvisDemoPeriode = () => {
+    const instruments = MARKETS_DATA.filter(i=>i.marche===client.marche && i.devise===client.devise &&
+      Number(i.cours)>0 && (i.type==='Action'||i.type==='Obligation'));
+    const trades=[];
+    if(!instruments.length) return trades;
+    const flux=[...fluxPeriode].sort((a,b)=>a.date-b.date);
+    const stockVente=new Map();
+    flux.forEach((m,index)=>{
+      const achat=m.type==='Dépôt';
+      const instrument=achat ? instruments[index%instruments.length]
+        : instruments.find(i=>{
+          const reference=gsmGroupedAvailableHolding(client,i);
+          if(!stockVente.has(i.nom)) stockVente.set(i.nom,reference.amount??0);
+          return stockVente.get(i.nom)>0;
+        });
+      if(!instrument) return;
+      const prix=Number(instrument.cours);
+      const qteCible=Math.floor(Number(m.montant)*(achat?0.97:0.80)/prix);
+      const qte=achat?qteCible:Math.min(qteCible,stockVente.get(instrument.nom));
+      if(!Number.isInteger(qte)||qte<=0) return;
+      const dateOperation=achat
+        ? new Date(Math.min(plageRapport.fin.getTime(),m.date.getTime()+2*86400000))
+        : new Date(Math.max(plageRapport.debut.getTime(),m.date.getTime()-86400000));
+      if(dateOperation<plageRapport.debut||dateOperation>plageRapport.fin) return;
+      const avis={
+        id:'DEMO-EXEC-'+client.id+'-'+m.id,client:client.nom,titre:instrument.nom,
+        sens:achat?'Achat':'Vente',qte,prix,marche:instrument.marche,devise:instrument.devise,
+        date:gsmReportFormatFrDate(dateOperation), dateOperation,simule:true,
+        source:'Exécution de démonstration liée au flux',
+        depotId:achat?m.id:null,
+        frais:{tauxComSgi:0.005,tauxTaf:0.18,tauxIrvm:0,tauxFraisChange:0},
+      };
+      const calcul=calculerAvis(avis);
+      if(achat && calcul.montantDebite>m.montant) return;
+      if(!achat) stockVente.set(instrument.nom,stockVente.get(instrument.nom)-qte);
+      trades.push({...avis,calcul});
+    });
+    return trades;
+  };
+
+  const avisPeriodeApi = reportingApiDisponible
+    ? reportingApiState.data.trades
+        .map(avis=>({...avis,dateOperation:avis.dateOperation||gsmReportParseDate(avis.date)}))
+        .filter(avis=>avis.dateOperation && tradeInPeriod(avis))
+    : [];
+  const avisPeriodeBase = reportingSimulationActive
+    ? avisPeriodeLocaux.length || groupedTradesPeriode.length
+      ? avisPeriodeLocaux
+      : construireAvisDemoPeriode()
+    : [];
+  const avisPeriode = (reportingApiDisponible ? avisPeriodeApi
+    : reportingSimulationActive ? [...avisPeriodeBase,...groupedTradesPeriode] : [])
+    .filter(avis=>['Achat','Vente'].includes(avis.sens)&&Number(avis.qte)>0&&Number(avis.calcul?.montantBrut)>0&&Number(FX[avis.devise||client.devise])>0)
+    .sort((a,b)=>a.dateOperation-b.dateOperation);
+  const avisPeriodeSimules = reportingSimulationActive;
+  const avisClientChronologiques = avisPeriode;
+  const investissementParDepot = gsmReportAllocateDeposits(fluxPeriode,avisPeriode,client.devise,reportingSimulationActive);
+  const dateInvestissement95Pourcent = depot => investissementParDepot.get(depot.id);
+  
   const fluxPeriodeAnalyse = fluxPeriode.map((flux) =>
     flux.type === 'Dépôt'
       ? {
@@ -17258,118 +17459,6 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
           scenarioSansRetrait: scenarioSansRetrait(flux),
         }
   );
-
-  const avisPeriodeLocaux = AVIS.filter((avis) => {
-    if (avis.client !== client.nom) return false;
-    const dateAvis = parseFR(avis.date);
-    return dateAvis >= plageRapport.debut && dateAvis <= plageRapport.fin;
-  }).map((avis) => ({ ...avis, calcul: calculerAvis(avis), simule: true }));
-
-  const construireAvisDemoPeriode = () => {
-    const seed = liquidityHistorySeed(
-      `${client.id}-${client.nom}-${reportPeriod}-avis-demo`
-    );
-    const encours = Math.max(1, Number(client.encours || 0));
-    const dateOperation = (ratio) => {
-      const date = new Date(
-        plageRapport.debut.getTime() +
-          (plageRapport.fin.getTime() - plageRapport.debut.getTime()) * ratio
-      );
-      return `${String(date.getDate()).padStart(2, '0')}/${String(
-        date.getMonth() + 1
-      ).padStart(2, '0')}/${date.getFullYear()}`;
-    };
-
-    const construire = (suffixe, sens, titre, ratio, tauxFrais, montantPct) => {
-      const montantBrut = encours * montantPct;
-      const qte = 100 + (seed % 75);
-      const prix = montantBrut / qte;
-      const totalFrais = montantBrut * tauxFrais;
-      return {
-        id: `DEMO-${client.id}-${suffixe}`,
-        client: client.nom,
-        titre,
-        sens,
-        qte,
-        prix,
-        marche: client.marche,
-        devise: client.devise,
-        date: dateOperation(ratio),
-        simule: true,
-        calcul: {
-          montantBrut,
-          totalFrais,
-          comSgi: totalFrais * 0.72,
-          irvm: 0,
-          taf: totalFrais * 0.18,
-          fraisChange: totalFrais * 0.10,
-          montantDebite: sens === 'Achat' ? montantBrut + totalFrais : 0,
-          montantCredite: sens === 'Vente' ? montantBrut - totalFrais : 0,
-        },
-      };
-    };
-
-    return [
-      construire(
-        'AV-ACHAT',
-        'Achat',
-        client.marche === 'GSE'
-          ? 'GCB BANK'
-          : client.marche === 'NGX'
-          ? 'MTN NIGERIA'
-          : 'SONATEL',
-        0.31,
-        0.0065,
-        0.038
-      ),
-      construire(
-        'AV-VENTE',
-        'Vente',
-        client.marche === 'GSE'
-          ? 'GCB BANK'
-          : client.marche === 'NGX'
-          ? 'ZENITH BANK'
-          : 'ECOBANK CI',
-        0.55,
-        0.0072,
-        0.024
-      ),
-      construire(
-        'AV-ACHAT-2',
-        'Achat',
-        client.marche === 'GSE'
-          ? 'Obligation Corporate GSE 2027'
-          : client.marche === 'NGX'
-          ? 'Obligation Trésor NGN 2028'
-          : 'Obligation Trésor CI 6.5% 2029',
-        0.76,
-        0.0048,
-        0.029
-      ),
-    ];
-  };
-
-  const avisPeriodeApi = reportingApiDisponible
-    ? reportingApiState.data.trades.filter((avis) => {
-        const dateAvis = avis.dateOperation || gsmReportParseDate(avis.date);
-        return (
-          dateAvis &&
-          dateAvis >= plageRapport.debut &&
-          dateAvis <= plageRapport.fin
-        );
-      })
-    : [];
-
-  const avisPeriode = reportingApiDisponible
-    ? avisPeriodeApi
-    : reportingSimulationAutorisee
-    ? avisPeriodeLocaux.length > 0
-      ? avisPeriodeLocaux
-      : construireAvisDemoPeriode()
-    : [];
-
-  const avisPeriodeSimules =
-    !reportingApiDisponible && reportingSimulationAutorisee;
 
   const fraisTransactionPeriode = avisPeriode.reduce(
     (total, avis) =>
@@ -17430,6 +17519,22 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
     : reportingSimulationAutorisee
     ? Number(client.encours || 0) * tauxFraisFonctionnementDemo
     : null;
+
+  const rapportEspeces = gsmReportCashSummary({
+    client, movements:fluxPeriode, trades:avisPeriode, operatingFees:fraisFonctionnementPeriode,
+    grouped:groupedReport, baseTrades:avisPeriodeBase.filter(avis=>avisPeriode.includes(avis)),
+    priorGroupedTrades:groupedTradesAvant, apiData:reportingApiDisponible?reportingApiState.data:null,
+    simulated:reportingSimulationActive, sourceAvailable:reportingApiDisponible,
+  });
+  const rapportTitres = gsmReportTitleSummary({
+    client, trades:avisPeriode, baseTrades:avisPeriodeBase.filter(avis=>avisPeriode.includes(avis)),
+    priorGroupedTrades:groupedTradesAvant, grouped:groupedReport,
+    apiData:reportingApiDisponible?reportingApiState.data:null, simulated:reportingSimulationActive,
+  });
+  const montantRapport = value => value==null || !Number.isFinite(value)
+    ? 'Indisponible' : fmt(Math.round(value))+' '+client.devise;
+  const quantiteRapport = value => value==null || !Number.isFinite(value) ? '—' : fmt(value);
+  const donneesRapportDisponibles = reportingApiDisponible || reportingSimulationActive;
 
   const debutRevenusFuturs = new Date(plageRapport.fin);
   debutRevenusFuturs.setDate(debutRevenusFuturs.getDate() + 1);
@@ -17685,10 +17790,6 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
     devise: client.devise,
   }));
   const besoinsReequilibrage = besoinsReequilibrageClient(client);
-  const impactOrdresGroupes = gsmGroupedLiquidityImpactForPortfolio(
-    client,
-    groupedDrafts
-  );
   const historiqueClassesActifs = buildHistoriqueClassesActifs(client);
   const repartitionEtatsActions = buildRepartitionEtatsInvestissement(
     client,
@@ -17758,215 +17859,81 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
         </div>
       </div>
 
-      {impactOrdresGroupes.concerne && (
-        <Card
-          className="p-4"
-          style={{ borderColor: '#D9E1EF', background: '#FCFDFF' }}
-        >
-          <div className="flex items-start justify-between gap-3 flex-wrap">
-            <div>
-              <Eyebrow>Simulation des comptes · ordres groupés</Eyebrow>
-              <div className="text-lg font-bold" style={{ color: C.ink }}>
-                Espèces & compte titres
-              </div>
-              <div className="text-[14px] mt-2 max-w-5xl leading-[1.45]" style={{ color: C.sub }}>
-                Les acquisitions exécutées diminuent les espèces et augmentent les
-                positions titres. Les cessions exécutées produisent l'effet inverse.
-                Les reliquats ouverts restent seulement réservés.
-              </div>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <Badge tone="gold">
-                {impactOrdresGroupes.ordresOuverts} ordre(s) ouvert(s)
-              </Badge>
-              <Badge tone="teal">
-                {impactOrdresGroupes.ordresExecutes} ordre(s) exécuté(s)
-              </Badge>
+      <Card className="p-4" style={{borderColor:'#D9E1EF',background:'#FCFDFF'}}>
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <Eyebrow>Rapprochement des comptes sur la période</Eyebrow>
+            <div className="text-lg font-bold" style={{color:C.ink}}>Espèces & compte titres</div>
+            <div className="text-sm mt-2" style={{color:C.sub}}>
+              {formatDateFluxClient(plageRapport.debut)} → {formatDateFluxClient(plageRapport.fin)} · Même journal de dépôts, retraits, achats, ventes et frais que l'analyse des flux.
             </div>
           </div>
-
-          <div className="grid grid-cols-2 lg:grid-cols-6 gap-2 mt-3">
-            <div className="rounded-xl p-2.5" style={{ background: '#F7F8FA' }}>
-              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
-                Espèces avant
-              </div>
-              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.ink }}>
-                {impactOrdresGroupes.compteEspecesReference == null
-                  ? 'Non documenté'
-                  : `${fmt(Math.round(impactOrdresGroupes.compteEspecesReference))} ${client.devise}`}
-              </div>
+          <div className="flex flex-wrap gap-2">
+            <Badge tone={reportingApiDisponible?'teal':reportingSimulationActive?'gold':'coral'}>{reportingApiDisponible?'Données API':reportingSimulationActive?'Simulation cohérente':'Données indisponibles'}</Badge>
+            {donneesRapportDisponibles && <Badge tone="navy">{avisPeriode.length} exécution(s) sur la période</Badge>}
+            {reportingSimulationActive && <Badge tone="gold">{groupedReport?.ordresOuverts||0} instruction(s) ouverte(s) · simulation</Badge>}
+          </div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3 mt-4">
+          {[
+            ['Espèces début de période',rapportEspeces.opening,'#F7F8FA',C.ink],
+            ['Dépôts',donneesRapportDisponibles?rapportEspeces.depots:null,'#EAF8F3',C.teal],
+            ['Retraits',donneesRapportDisponibles?-rapportEspeces.retraits:null,'#FFF4F1',C.coral],
+            ['Achats exécutés · débit net',donneesRapportDisponibles?-rapportEspeces.debits:null,'#FFF4F1',C.coral],
+            ['Ventes exécutées · crédit net',donneesRapportDisponibles?rapportEspeces.credits:null,'#EAF8F3',C.teal],
+            ['Frais de fonctionnement',rapportEspeces.operatingFees==null?null:-rapportEspeces.operatingFees,'#FFF8E9',C.gold],
+            ['Espèces comptables · fin',rapportEspeces.closing,'#F4F6FF',C.navy],
+            ['Espèces réservées',rapportEspeces.reserved,'#FFF8E9',C.gold],
+            ['Espèces disponibles',rapportEspeces.available,'#EFF8F5',C.teal],
+          ].map(([label,value,bg,color])=>(
+            <div key={label} className="rounded-xl p-3 border" style={{background:bg,borderColor:C.line}}>
+              <div className="text-sm font-semibold" style={{color:C.sub}}>{label}</div>
+              <div className="text-base font-bold mt-1" style={{...F_MONO,color}}>{montantRapport(value)}</div>
             </div>
-
-            <div className="rounded-xl p-2.5" style={{ background: '#FFF4F1' }}>
-              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
-                Achats exécutés
+          ))}
+        </div>
+        <div className="mt-3 text-sm" style={{color:C.sub}}>
+          {donneesRapportDisponibles?<>Achats bruts : {montantRapport(rapportEspeces.achats)} · Ventes brutes : {montantRapport(rapportEspeces.ventes)} · Frais de transaction : {montantRapport(rapportEspeces.frais)} (déjà compris dans les débits/crédits nets).</>:'Les soldes et opérations ne sont pas remplacés par des zéros en production.'}
+        </div>
+        {reportingSimulationActive && <div className="mt-2 text-sm" style={{color:C.sub}}>Solde initial reconstitué pour la démonstration, à partir de la liquidité de référence et des écritures de la période. Les exécutions d'ordres groupés sont intégrées à leurs dates, hors frais non simulés. Aucun mouvement réel n’est créé.</div>}
+        {reportingApiDisponible && <div className="mt-2 text-sm" style={{color:C.sub}}>Les soldes proviennent du relevé fourni par l'API. Une valeur absente reste indisponible. Les revenus futurs et retards de paiement ne sont pas assimilés à des espèces encaissées.</div>}
+        {rapportEspeces.variance!=null && Math.abs(rapportEspeces.variance)>0.01 && <div className="mt-2 p-3 rounded-lg" style={{background:'#FFF8E9',color:C.ink}}>Écart de rapprochement : {montantRapport(rapportEspeces.variance)}. Autres écritures ou données manquantes à contrôler ; le solde comptable déclaré est conservé.</div>}
+        {rapportEspeces.shortage!=null && rapportEspeces.shortage>0.01 && <div className="mt-2 p-3 rounded-lg" style={{background:'#FFF4F1',color:C.coral}}>Insuffisance pour couvrir les engagements : {montantRapport(rapportEspeces.shortage)}. Les réservations ne sont pas des achats exécutés.</div>}
+        <div className="mt-3 rounded-xl border p-3" style={{borderColor:'#EAD9AD',background:'#FFFCF5'}}>
+          <div className="font-bold text-sm" style={{color:C.ink}}>Liquidité réservée</div>
+          <dl className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
+            {[
+              ["Total en cours d'investissement",rapportEspeces.reserved],
+              ['Pour investissement Actions',reportingSimulationActive?groupedReport?.pourInvestissementActions??0:null],
+              ['Pour investissement Obligations',reportingSimulationActive?groupedReport?.pourInvestissementObligations??0:null],
+            ].map(([label,value])=>(
+              <div key={label} className="min-w-0 rounded-lg border p-3" style={{borderColor:'#EAD9AD',background:'#FFFCF5'}}>
+                <dt className="text-sm font-semibold" style={{color:C.sub}}>{label}</dt>
+                <dd className="mt-1 text-base font-bold break-words" style={{...F_MONO,color:C.ink}}>{montantRapport(value)}</dd>
               </div>
-              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.coral }}>
-                -{fmt(Math.round(impactOrdresGroupes.achatsExecutes))} {client.devise}
-              </div>
-            </div>
-
-            <div className="rounded-xl p-2.5" style={{ background: '#EAF8F3' }}>
-              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
-                Ventes exécutées
-              </div>
-              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.teal }}>
-                +{fmt(Math.round(impactOrdresGroupes.ventesExecutees))} {client.devise}
-              </div>
-            </div>
-
-            <div className="rounded-xl p-2.5" style={{ background: '#F4F6FF' }}>
-              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
-                Espèces comptables
-              </div>
-              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.navy }}>
-                {impactOrdresGroupes.compteEspecesApresExecutions == null
-                  ? 'À contrôler'
-                  : `${fmt(Math.round(impactOrdresGroupes.compteEspecesApresExecutions))} ${client.devise}`}
-              </div>
-            </div>
-
-            <div className="rounded-xl p-2.5" style={{ background: '#FFF8E9' }}>
-              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
-                Cash réservé
-              </div>
-              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.gold }}>
-                {fmt(Math.round(impactOrdresGroupes.enCoursInvestissement))} {client.devise}
-              </div>
-            </div>
-
-            <div className="rounded-xl p-2.5" style={{ background: '#EFF8F5' }}>
-              <div className="text-[15px] uppercase font-semibold" style={{ color: C.sub }}>
-                Espèces disponibles
-              </div>
-              <div className="text-[16px] font-bold mt-1.5" style={{ ...F_MONO, color: C.teal }}>
-                {impactOrdresGroupes.compteEspecesDisponible == null
-                  ? 'À contrôler'
-                  : `${fmt(Math.round(impactOrdresGroupes.compteEspecesDisponible))} ${client.devise}`}
-              </div>
+            ))}
+          </dl>
+        </div>
+        <div className="mt-3 rounded-xl border overflow-hidden" style={{borderColor:C.line,background:'#fff'}}>
+          <div className="p-3 flex justify-between flex-wrap gap-3" style={{background:'#F7F8FA'}}>
+            <div className="text-base font-bold" style={{color:C.ink}}>Compte titres</div>
+            <div className="text-sm" style={{color:C.sub}}>
+              {donneesRapportDisponibles?<>Titres achetés : {fmt(avisPeriode.filter(a=>a.sens==='Achat').reduce((s,a)=>s+a.qte,0))} · Titres vendus : {fmt(avisPeriode.filter(a=>a.sens==='Vente').reduce((s,a)=>s+a.qte,0))}</>:'Exécutions indisponibles'}
             </div>
           </div>
-
-          <div
-            className="mt-2 rounded-xl border p-3"
-            style={{ borderColor: '#EAD9AD', background: '#FFFCF5' }}
-          >
-            <div className="text-[13px] font-bold" style={{ color: C.ink }}>
-              Liquidité réservée
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3 text-[13px]">
-              <div className="flex justify-between gap-2">
-                <span style={{ color: C.sub }}>En cours d'investissement</span>
-                <b style={{ ...F_MONO, color: C.gold }}>
-                  {fmt(Math.round(impactOrdresGroupes.enCoursInvestissement))} {client.devise}
-                </b>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span style={{ color: C.sub }}>Pour investissement Actions</span>
-                <b style={{ ...F_MONO, color: C.navy }}>
-                  {fmt(Math.round(impactOrdresGroupes.pourInvestissementActions))} {client.devise}
-                </b>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span style={{ color: C.sub }}>Pour investissement Obligations</span>
-                <b style={{ ...F_MONO, color: C.indigo }}>
-                  {fmt(Math.round(impactOrdresGroupes.pourInvestissementObligations))} {client.devise}
-                </b>
-              </div>
-            </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm" style={{minWidth:820}}>
+              <thead style={{background:'#FAFAFC'}}><tr>{['Titre / marché','Quantité début','Achats exécutés','Ventes exécutées','Quantité fin','Réservé vente','Disponible'].map(h=><th className="p-3 text-left whitespace-nowrap" key={h} style={{color:C.sub}}>{h}</th>)}</tr></thead>
+              <tbody>{rapportTitres.map(row=><tr key={row.key} style={{borderTop:'1px solid '+C.line}}>
+                <td className="p-3"><div className="font-bold" style={{color:C.ink}}>{row.titre}</div><div style={{color:C.sub}}>{row.marche} · {row.devise} · {row.source}</div></td>
+                {[row.opening,row.buys,row.sells,row.closing,row.reserved,row.available].map((v,i)=><td key={i} className="p-3 whitespace-nowrap" style={{...F_MONO,color:i===1?C.teal:i===2?C.coral:C.ink}}>{quantiteRapport(v)}</td>)}
+              </tr>)}</tbody>
+            </table>
+            {rapportTitres.length===0 && <div className="p-4 text-center text-sm" style={{color:C.sub}}>Aucun mouvement titres exécuté ni position documentée à afficher.</div>}
           </div>
-
-          <div
-            className="mt-2 rounded-xl border overflow-hidden"
-            style={{ borderColor: C.line, background: '#fff' }}
-          >
-            <div
-              className="px-3 py-2 flex items-center justify-between gap-3 flex-wrap"
-              style={{ background: '#F7F8FA' }}
-            >
-              <div className="text-[15px] font-bold" style={{ color: C.ink }}>
-                Compte titres
-              </div>
-              <div className="text-[13px]" style={{ color: C.sub }}>
-                Exécuté : +{fmt(impactOrdresGroupes.titresAchetes)} achat(s)
-                {' · '}-{fmt(impactOrdresGroupes.titresVendus)} vente(s)
-                {' · '}Réservé vente : {fmt(impactOrdresGroupes.titresReservesVente)}
-              </div>
-            </div>
-
-            <div className="divide-y" style={{ borderColor: C.line }}>
-              {impactOrdresGroupes.positionsTitres.map((position) => (
-                <div
-                  key={position.key}
-                  className="px-3 py-2.5 grid grid-cols-2 md:grid-cols-6 gap-4 items-center text-[14px]"
-                  style={{ borderColor: C.line }}
-                >
-                  <div className="md:col-span-2 min-w-0">
-                    <div className="font-bold truncate text-[15px]" style={{ color: C.ink }}>
-                      {position.titre}
-                    </div>
-                    <div className="text-[15px]" style={{ color: C.sub }}>
-                      {position.marche} · {position.source}
-                      {position.indicative ? ' · estimation démo' : ''}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Avant</div>
-                    <b style={{ ...F_MONO, color: C.ink }}>
-                      {position.quantiteReference == null ? '—' : fmt(position.quantiteReference)}
-                    </b>
-                  </div>
-
-                  <div>
-                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Exécutions</div>
-                    <b
-                      style={{
-                        ...F_MONO,
-                        color:
-                          position.variationExecutee > 0
-                            ? C.teal
-                            : position.variationExecutee < 0
-                            ? C.coral
-                            : C.sub,
-                      }}
-                    >
-                      {position.variationExecutee >= 0 ? '+' : ''}
-                      {fmt(position.variationExecutee)}
-                    </b>
-                  </div>
-
-                  <div>
-                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Réservé vente</div>
-                    <b style={{ ...F_MONO, color: C.gold }}>
-                      {fmt(position.ventesReserveesQte)}
-                    </b>
-                  </div>
-
-                  <div>
-                    <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>Disponible</div>
-                    <b style={{ ...F_MONO, color: C.navy }}>
-                      {position.quantiteDisponible == null ? '—' : fmt(position.quantiteDisponible)}
-                    </b>
-                  </div>
-                </div>
-              ))}
-
-              {impactOrdresGroupes.positionsTitres.length === 0 && (
-                <div className="px-4 py-5 text-center text-[13px]" style={{ color: C.sub }}>
-                  Aucun mouvement titres simulé sur ce portefeuille.
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="text-[13px] mt-3 leading-[1.45]" style={{ color: C.sub }}>
-            <b style={{ color: C.ink }}>Contrôle :</b>{' '}
-            les ordres ouverts affectent uniquement les disponibilités ; les soldes
-            comptables sont modifiés uniquement par les exécutions simulées.
-          </div>
-        </Card>
-      )}
+        </div>
+        <div className="mt-3 text-sm" style={{color:C.sub}}>Contrôle : les achats débitent les espèces et augmentent les titres ; les ventes font l'inverse. Une réservation réduit uniquement le disponible. Les positions sans quantité ni exécution identifiable ne figurent pas dans le tableau.</div>
+      </Card>
 
       <Card
         className="p-5"
@@ -18401,8 +18368,8 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
               </div>
               <div className="flex gap-2 flex-wrap">
                 {fluxPeriodeSimules && <Badge tone="gold">Simulation</Badge>}
-                <Badge tone="teal">Dépôts : {fmt(Math.round(depotsPeriode))} {client.devise}</Badge>
-                <Badge tone="gold">Retraits : {fmt(Math.round(retraitsPeriode))} {client.devise}</Badge>
+                <Badge tone="teal">Dépôts : {montantRapport(donneesRapportDisponibles ? depotsPeriode : null)}</Badge>
+                <Badge tone="gold">Retraits : {montantRapport(donneesRapportDisponibles ? retraitsPeriode : null)}</Badge>
               </div>
             </div>
 
@@ -18439,13 +18406,15 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
                             {depot ? (
                               <div className="min-w-[260px]">
                                 <div className="text-[14px] font-bold" style={{ color: C.ink }}>
-                                  ≥95 % investi le {formatDateFluxClient(investissement95.date)}
+                                  {investissement95.date
+                                    ? '≥95 % investi le '+formatDateFluxClient(investissement95.date)
+                                    : 'Seuil de 95 % non établi'}
                                 </div>
                                 <div className="text-[13px] mt-1" style={{ color: C.sub }}>
-                                  {investissement95.source}
+                                  {investissement95.source} · {investissement95.pourcentage.toFixed(1)} % rapproché
                                 </div>
                                 <div className="mt-1">
-                                  <Badge tone={investissement95.statut === 'Observé' ? 'teal' : 'gold'}>
+                                  <Badge tone={investissement95.date ? 'teal' : 'gold'}>
                                     {investissement95.statut}
                                   </Badge>
                                 </div>
@@ -18563,7 +18532,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
               </div>
             ) : (
               <div className="mt-3 p-5 rounded-xl text-center text-xs" style={{ background: '#F7F8FA', color: C.sub }}>
-                Aucun dépôt ou retrait n'est identifié dans la période sélectionnée.
+                {donneesRapportDisponibles ? "Aucun dépôt ou retrait n'est identifié dans la période sélectionnée." : 'Mouvements indisponibles : aucune donnée de remplacement en production.'}
               </div>
             )}
 
@@ -18605,10 +18574,10 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
                   Dépôts · mise au travail des liquidités
                 </div>
                 <div className="text-[13px] mt-1 leading-relaxed" style={{ color: C.sub }}>
-                  Pour chaque dépôt, le rapport présente la date à laquelle au moins 95 % du
-                  montant a été investi. La date est marquée « Observé » lorsqu'elle peut être
-                  reconstituée à partir des achats documentés ; sinon elle reste explicitement
-                  « Estimé » dans cette maquette.
+                  Les achats exécutés de la période sont rapprochés des dépôts par leur référence
+                  lorsqu'elle existe, sinon chronologiquement (FIFO indicatif), sans réutiliser un même achat. Les retraits réduisent les
+                  montants encore disponibles. Une date n'est affichée que si les achats rapprochés
+                  atteignent 95 % du dépôt ; sinon, le pourcentage constaté est indiqué.
                 </div>
               </div>
               <div className="rounded-xl border p-3" style={{ borderColor: '#F1CFCB', background: '#FFF8F6' }}>
@@ -18639,11 +18608,15 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
                 </div>
               </div>
 
+              <div className="mt-3 flex flex-wrap gap-2 text-sm">
+                <Badge tone="coral">Achats bruts : {montantRapport(donneesRapportDisponibles?rapportEspeces.achats:null)}</Badge>
+                <Badge tone="teal">Ventes brutes : {montantRapport(donneesRapportDisponibles?rapportEspeces.ventes:null)}</Badge>
+              </div>
               <div className="grid grid-cols-2 gap-3 mt-3">
                 <div className="rounded-xl p-3" style={{ background: '#FFF8ED' }}>
                   <div className="text-[14px] uppercase font-semibold" style={{ color: C.sub }}>Frais de transaction SGI / marché</div>
                   <div className="text-sm font-bold mt-1" style={{ color: C.ink, ...F_MONO }}>
-                    {fmt(Math.round(fraisTransactionPeriode))} {client.devise}
+                    {montantRapport(donneesRapportDisponibles ? fraisTransactionPeriode : null)}
                   </div>
                 </div>
                 <div className="rounded-xl p-3" style={{ background: '#F7F8FA' }}>
@@ -18666,6 +18639,7 @@ function PortefeuilleDetail({ client, go, reportOpen, onGenerateReport, groupedD
                         </div>
                         <div className="text-[15px] leading-[1.35]" style={{ color: C.sub }}>
                           {avis.date} · {fmt(avis.qte)} titre(s) × {fmtPrice(avis.prix)} {avis.devise}
+                          {avis.source ? ' · '+avis.source : ''}
                         </div>
                       </div>
                       <div className="text-xs font-bold whitespace-nowrap" style={{ color: C.coral, ...F_MONO }}>
@@ -36171,6 +36145,115 @@ function Cession({
   );
 }
 
+/* Affectations indicatives communes au Money Management et au Comité de gestion.
+ * Les catégories sont exclusives : aucune réserve d'achat n'est comptée comme
+ * une contrainte de retrait, et les ordres exécutés ne sont pas des espèces.
+ * Il s'agit du modèle existant de la maquette, pas d'un relevé du backend.
+ */
+const GSM_MONEY_MANAGEMENT_AFFECTATIONS = [
+  {
+    numero: '11',
+    categorieComite: 'contrainte',
+    libelle: 'Retrait en cours',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Chargé de clientèle / Trésorerie',
+    poids: 7,
+  },
+  {
+    numero: '12',
+    categorieComite: 'dormante',
+    libelle: 'Autre liquidité à investir',
+    groupe: 'À investir',
+    responsable: 'Système',
+    poids: 18,
+  },
+  {
+    numero: '13',
+    categorieComite: 'investissement',
+    libelle: 'Achat marché monétaire — OAT',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Gestionnaire de portefeuille',
+    poids: 8,
+  },
+  {
+    numero: '14',
+    categorieComite: 'investissement',
+    libelle: 'Achat marché monétaire — BAT',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Gestionnaire de portefeuille',
+    poids: 7,
+  },
+  {
+    numero: '15',
+    categorieComite: 'investissement',
+    libelle: 'Achat marché financier — OPV / APE',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Gestionnaire de portefeuille',
+    poids: 10,
+  },
+  {
+    numero: '16',
+    categorieComite: 'investissement',
+    libelle: 'Achat marché financier — Actions',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Gestionnaire de portefeuille',
+    poids: 12,
+  },
+  {
+    numero: '17',
+    categorieComite: 'contrainte',
+    libelle: 'ESV — Amortissements bloqués',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Chargé de clientèle',
+    poids: 6,
+  },
+  {
+    numero: '18',
+    categorieComite: 'contrainte',
+    libelle: 'ESV — Intérêts bloqués',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Chargé de clientèle',
+    poids: 5,
+  },
+  {
+    numero: '19',
+    categorieComite: 'contrainte',
+    libelle: 'ESV — Dividendes bloqués',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Chargé de clientèle',
+    poids: 4,
+  },
+  {
+    numero: '20',
+    categorieComite: 'contrainte',
+    libelle: 'Ne pas réinvestir',
+    groupe: 'Bloquée / réservée',
+    responsable: 'Chargé de clientèle',
+    poids: 5,
+  },
+  {
+    numero: '21',
+    categorieComite: 'dormante',
+    libelle: 'Liquidité disponible',
+    groupe: 'Disponible',
+    responsable: 'Système',
+    poids: 18,
+  },
+];
+
+const gsmRepartitionMontantsLiquidite = (total, definitions) => {
+  const base = Math.max(0, Number(total) || 0);
+  let cumule = 0;
+  return definitions.map((definition, index) => {
+    const restant = Math.max(0, base - cumule);
+    const montant = index === definitions.length - 1
+      ? restant
+      : Math.min(restant, Math.round((base * definition.poids) / 100));
+    cumule += montant;
+    return { ...definition, montant };
+  });
+};
+
 function MoneyManagement({ go, devise = 'XOF' }) {
   const [filtreClient, setFiltreClient] = useState('');
   const [filtreMarche, setFiltreMarche] = useState('Tous');
@@ -36569,17 +36652,7 @@ function MoneyManagement({ go, devise = 'XOF' }) {
       .sort((a, b) => b.montant - a.montant);
   })();
 
-  const repartitionMontants = (total, definitions) => {
-    let cumule = 0;
-    return definitions.map((definition, index) => {
-      const dernier = index === definitions.length - 1;
-      const montant = dernier
-        ? Math.max(0, total - cumule)
-        : Math.round((total * definition.poids) / 100);
-      cumule += montant;
-      return { ...definition, montant };
-    });
-  };
+  const repartitionMontants = gsmRepartitionMontantsLiquidite;
 
   const detailLiquiditeParClient = synthesePortefeuilles.map((ligne, index) => {
     const client = ligne.client;
@@ -36697,85 +36770,7 @@ function MoneyManagement({ go, devise = 'XOF' }) {
       },
     ]);
 
-    const affectations = repartitionMontants(total, [
-      {
-        numero: '11',
-        libelle: 'Retrait en cours',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Chargé de clientèle / Trésorerie',
-        poids: 7,
-      },
-      {
-        numero: '12',
-        libelle: 'Autre liquidité à investir',
-        groupe: 'À investir',
-        responsable: 'Système',
-        poids: 18,
-      },
-      {
-        numero: '13',
-        libelle: 'Achat marché monétaire — OAT',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Gestionnaire de portefeuille',
-        poids: 8,
-      },
-      {
-        numero: '14',
-        libelle: 'Achat marché monétaire — BAT',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Gestionnaire de portefeuille',
-        poids: 7,
-      },
-      {
-        numero: '15',
-        libelle: 'Achat marché financier — OPV / APE',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Gestionnaire de portefeuille',
-        poids: 10,
-      },
-      {
-        numero: '16',
-        libelle: 'Achat marché financier — Actions',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Gestionnaire de portefeuille',
-        poids: 12,
-      },
-      {
-        numero: '17',
-        libelle: 'ESV — Amortissements bloqués',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Chargé de clientèle',
-        poids: 6,
-      },
-      {
-        numero: '18',
-        libelle: 'ESV — Intérêts bloqués',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Chargé de clientèle',
-        poids: 5,
-      },
-      {
-        numero: '19',
-        libelle: 'ESV — Dividendes bloqués',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Chargé de clientèle',
-        poids: 4,
-      },
-      {
-        numero: '20',
-        libelle: 'Ne pas réinvestir',
-        groupe: 'Bloquée / réservée',
-        responsable: 'Chargé de clientèle',
-        poids: 5,
-      },
-      {
-        numero: '21',
-        libelle: 'Liquidité disponible',
-        groupe: 'Disponible',
-        responsable: 'Système',
-        poids: 18,
-      },
-    ]);
+    const affectations = gsmRepartitionMontantsLiquidite(total, GSM_MONEY_MANAGEMENT_AFFECTATIONS);
 
     const sommeGroupe = (groupe) =>
       affectations
@@ -40992,7 +40987,8 @@ const comiteAgendaNormalise = (agenda) => {
     distincts.find((p) => p.id === id) ||
     normaliserPoint(COMITE_AGENDA_INITIAL.find((p) => p.id === id));
   return [
-    ...distincts.filter((p) => ![COMITE_SUIVI_PRECEDENT_ID, COMITE_CLOTURE_ID].includes(p.id)),
+    obligatoire('ouverture'),
+    ...distincts.filter((p) => !['ouverture', COMITE_SUIVI_PRECEDENT_ID, COMITE_CLOTURE_ID].includes(p.id)),
     obligatoire(COMITE_SUIVI_PRECEDENT_ID),
     obligatoire(COMITE_CLOTURE_ID),
   ];
@@ -41331,6 +41327,32 @@ function ComiteDocumentsAssociesEditor({
   );
 }
 
+// Ventilation de la poche de liquidité estimée, à périmètre et devise identiques
+// à la présentation des allocations. Les montants sont convertis avant cumul.
+const gsmComiteVentilationLiquidite = (clients, devise) => {
+  const categories = { contrainte: 0, dormante: 0, investissement: 0 };
+  for (const client of clients) {
+    const totalLocal = Math.max(0, Number(client.encours || 0) * Number(client.alloc?.Liquidité || 0) / 100);
+    for (const ligne of gsmRepartitionMontantsLiquidite(totalLocal, GSM_MONEY_MANAGEMENT_AFFECTATIONS)) {
+      categories[ligne.categorieComite] += comiteConvertirMontant(ligne.montant, client.devise, devise);
+    }
+  }
+  const total = Object.values(categories).reduce((s, montant) => s + montant, 0);
+  // Arrondis par cumul : les trois montants affichés totalisent exactement
+  // le montant arrondi de la poche, et les parts affichées totalisent 100,0 %.
+  let cumul = 0;
+  return Object.entries(categories).map(([id, montant]) => {
+    const avant = cumul;
+    cumul += montant;
+    return {
+      id,
+      montant,
+      montantAffiche: Math.round(cumul) - Math.round(avant),
+      poids: total > 0 ? (Math.round(1000 * cumul / total) - Math.round(1000 * avant / total)) / 10 : 0,
+    };
+  });
+};
+
 function Comite({
   devise = 'XOF',
   go,
@@ -41434,7 +41456,10 @@ function Comite({
   const [horlogeSeance, setHorlogeSeance] = useState(Date.now());
   const [nouveauPoint, setNouveauPoint] = useState('');
   const [nouveauPointDocuments, setNouveauPointDocuments] = useState([]);
-  const [pointOuvert, setPointOuvert] = useState('marche-analyse');
+  const [pointOuvert, setPointOuvert] = useState('ouverture');
+  const [gsmAuteur, setGsmAuteur] = useState('');
+  const [gsmChat, setGsmChat] = useState('');
+  const [gsmProposition, setGsmProposition] = useState({type:'ajout', pointId:'', titre:'', duree:10, justification:''});
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -41450,9 +41475,10 @@ function Comite({
   const modifierSeance = (champ, value) => setSeance((v) => ({ ...v, [champ]: value }));
   const modifierPoint = (id, changements) => setSeance((courant) => ({
     ...courant,
-    agenda: comiteAgendaNormalise(courant.agenda.map((p) => p.id === id ? { ...p, ...changements } : p)),
+    agenda: comiteAgendaNormalise(courant.agenda.map((p) => p.id === id ? { ...p, ...(id !== 'ouverture' && courant.agenda.find(x=>x.id==='ouverture')?.ordreDuJourAdopte ? Object.fromEntries(Object.entries(changements).filter(([k])=>!['titre','duree'].includes(k))) : changements) } : p)),
   }));
   const ajouterPoint = () => {
+    if (seance.agenda.find(p=>p.id==='ouverture')?.ordreDuJourAdopte) { setMessage('Rouvrez la discussion pour modifier l’ordre du jour.'); return; }
     const titre = nouveauPoint.trim();
     if (!titre) return;
     const id = `point-${Date.now()}`;
@@ -41471,7 +41497,7 @@ function Comite({
     setPointOuvert(id);
   };
   const retirerPoint = (id) => {
-    if ([COMITE_SUIVI_PRECEDENT_ID, COMITE_CLOTURE_ID].includes(id)) return;
+    if (['ouverture', COMITE_SUIVI_PRECEDENT_ID, COMITE_CLOTURE_ID].includes(id) || seance.agenda.find(p=>p.id==='ouverture')?.ordreDuJourAdopte) return;
     setSeance((courant) => ({ ...courant, agenda: comiteAgendaNormalise(courant.agenda.filter((p) => p.id !== id)) }));
   };
   const changerVote = (idPoint, idPersonne, vote) => setSeance((courant) => ({
@@ -41549,6 +41575,37 @@ function Comite({
     minutesPlanifiees += duree;
     return { ...p, index, debut, fin: comiteHeure(minutesPlanifiees), duree };
   });
+  const gsmOuverture = agendaPlanifie.find(p => p.id === 'ouverture');
+  const gsmAdopte = !!gsmOuverture?.ordreDuJourAdopte;
+  const gsmMembre = personnesPresentes.find(p => String(p.id) === String(gsmAuteur)) || personnesPresentes[0];
+  const gsmDiscussionActive = !!gsmOuverture?.demarreAt && !gsmOuverture?.termineAt;
+  const gsmEnvoyer = () => {
+    if (!gsmDiscussionActive || !gsmMembre || !gsmChat.trim()) return;
+    modifierPoint('ouverture', {messages:[...(gsmOuverture.messages || []), {id:Date.now(), auteur:gsmMembre.nom, fonction:gsmMembre.fonction, texte:gsmChat.trim(), creeAt:new Date().toISOString()}]});
+    setGsmChat('');
+  };
+  const gsmSoumettre = () => {
+    if (!gsmDiscussionActive || !gsmMembre) return;
+    const p = gsmProposition;
+    if ((p.type !== 'suppression' && !p.titre.trim()) || (p.type !== 'ajout' && !agendaPlanifie.some(x => x.id === p.pointId && !['ouverture', COMITE_SUIVI_PRECEDENT_ID, COMITE_CLOTURE_ID].includes(x.id)))) return;
+    modifierPoint('ouverture', {modifications:[...(gsmOuverture.modifications || []), {...p, id:Date.now(), auteur:gsmMembre.nom, statut:'Proposée'}]});
+    setGsmProposition({type:'ajout', pointId:'', titre:'', duree:10, justification:''});
+  };
+  const gsmStatuer = (id, statut) => {
+    if (!gsmDiscussionActive || !quorumAtteint) return;
+    setSeance(c => {
+      const o = c.agenda.find(p => p.id === 'ouverture');
+      const m = (o.modifications || []).find(p => p.id === id && p.statut === 'Proposée');
+      if (!m) return c;
+      let agenda = c.agenda;
+      if (statut === 'Acceptée') {
+        if (m.type === 'ajout') agenda = [...agenda, {id:`gsm-proposition-${m.id}`, titre:m.titre, duree:m.duree, nature:'decision'}];
+        else if (m.type === 'suppression') agenda = agenda.filter(p => p.id !== m.pointId);
+        else agenda = agenda.map(p => p.id === m.pointId ? {...p, titre:m.titre, duree:m.duree} : p);
+      }
+      return {...c, agenda:comiteAgendaNormalise(agenda.map(p => p.id === 'ouverture' ? {...p, modifications:o.modifications.map(x => x.id === id ? {...x, statut} : x)} : p))};
+    });
+  };
   const dureePrevue = agendaPlanifie.reduce((somme, p) => somme + p.duree, 0);
   const pointEnCours = agendaPlanifie.find((p) => p.demarreAt && !p.termineAt);
   const precedentArchive = [...archivesComite]
@@ -41646,6 +41703,35 @@ function Comite({
       c.devise, devise
     ), 0
   );
+
+  const assetMixAllocation = ASSET_KEYS.map((name) => {
+    const montant = name === 'Liquidité'
+      ? liquiditeEstimee
+      : clients.reduce((somme, client) =>
+          somme + comiteConvertirMontant(
+            Number(client.encours || 0) * Number(client.alloc?.[name] || 0) / 100,
+            client.devise, devise
+          ), 0);
+    return { name, montant, value: Number(comitePourcentage(montant, totalRef).toFixed(1)) };
+  }).filter((part) => part.montant > 0);
+  const ventilationLiquiditeAllocation = gsmComiteVentilationLiquidite(clients, devise);
+  const libellesVentilationLiquidite = {
+    contrainte: {
+      label: 'Liquidité sous contrainte',
+      description: 'Retraits en cours, revenus ou remboursements bloqués et espèces à ne pas réinvestir.',
+      color: C.coral,
+    },
+    dormante: {
+      label: 'Liquidité dormante',
+      description: 'Espèces disponibles ou à investir, sans affectation à une opération d’achat.',
+      color: C.gold,
+    },
+    investissement: {
+      label: 'Liquidité en cours d’investissement',
+      description: 'Espèces affectées aux achats OAT, BAT, OPV / APE et actions, non encore investies.',
+      color: C.teal,
+    },
+  };
 
   const marcheHistoriqueBourses = Object.keys(COMITE_INDICES_PAR_BOURSE);
   const marcheHistoriqueIndices =
@@ -43402,7 +43488,7 @@ function Comite({
                 <h4 className="text-sm font-bold" style={{ color: C.ink }}>Allocation des fonds clients</h4>
                 <p className="text-xs mt-2" style={{ color: C.sub }}>Encours {fmt(Math.round(totalRef))} {devise} · {clients.length} portefeuille(s)</p>
                 <div className="mt-3 space-y-2">
-                  {assetMixAnalyse.map((part) => <div key={part.name}>
+                  {assetMixAllocation.map((part) => <div key={part.name}>
                     <div className="flex justify-between gap-2 text-[11px]"><span>{part.name}</span><b>{part.value.toFixed(1)} %</b></div>
                     <div className="w-full h-1.5 rounded-full overflow-hidden mt-1" style={{ background: '#E8EBF2' }}>
                       <div className="h-full" style={{ background: part.name === 'Liquidité' ? C.teal : part.name === 'Actions' ? C.navy : C.gold, width: `${Math.min(100, Math.max(0, part.value))}%` }} />
@@ -43422,6 +43508,18 @@ function Comite({
                   ? Math.max(0, Math.floor(((point.termineAt ? new Date(point.termineAt).getTime() : horlogeSeance) - new Date(point.demarreAt).getTime()) / 60000))
                   : null;
                 const decisionsLiees = decisionsPourRapport.filter((d) => (point.decisionsIds || []).includes(String(d.id)));
+            if (point.id === 'ouverture') return <Card key={point.id} className="p-4 md:p-5 space-y-4 min-w-0" style={{borderColor:'#E7C983'}}>
+              <Eyebrow>Ouverture du comité · gouvernance</Eyebrow>
+              <h3 className="text-base font-bold" style={{color:C.ink}}>Ouverture, présence et validation du quorum</h3>
+              <div className="flex flex-wrap gap-2"><Badge tone={quorumAtteint?'teal':'coral'}>Quorum {quorumAtteint?'atteint':'insuffisant'} · {personnesPresentes.length}/{personnesConvoquees.length}</Badge><Badge tone={gsmAdopte?'teal':'gold'}>{gsmAdopte?'Ordre du jour adopté':'Ordre du jour à adopter'}</Badge></div>
+              <div className="flex flex-wrap gap-2">{!point.demarreAt && <Btn disabled={!!pointEnCours} onClick={()=>tournerPoint(point.id,'demarrer')}>Ouvrir la séance</Btn>}{gsmDiscussionActive && <Btn disabled={!quorumAtteint || (point.modifications || []).some(m=>m.statut==='Proposée')} onClick={()=>modifierPoint(point.id,{ordreDuJourAdopte:true,termineAt:new Date().toISOString(),compteRendu:`Quorum atteint (${personnesPresentes.length}/${personnesConvoquees.length}). Ordre du jour adopté.`})}>Valider le quorum &amp; adopter l’ordre du jour</Btn>}{point.termineAt && <Btn tone="ghost" disabled={!!pointEnCours} onClick={()=>modifierPoint(point.id,{termineAt:null,ordreDuJourAdopte:false,compteRendu:''})}>Rouvrir la discussion</Btn>}</div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="rounded-xl border p-4" style={{borderColor:C.line}}><h4 className="text-sm font-bold">Membres de la séance</h4>{personnesConvoquees.map(p=><div key={p.id} className="flex justify-between gap-2 py-2 text-xs"><span>{p.nom} · {p.fonction}</span><Badge tone={seance.presences?.[p.id]==='present'?'teal':'slate'}>{seance.presences?.[p.id]==='present'?'Présent':'Non présent'}</Badge></div>)}<Btn tone="ghost" onClick={()=>setOnglet('presence')}>Feuille de présence</Btn></div>
+                <div className="rounded-xl border p-4 space-y-2" style={{borderColor:C.line}}><h4 className="text-sm font-bold">Discussion du comité</h4><div className="max-h-56 overflow-auto space-y-2">{(point.messages || []).map(m=><div key={m.id} className="rounded-lg border p-2 text-xs" style={{borderColor:C.line}}><b>{m.auteur}</b> · {new Date(m.creeAt).toLocaleTimeString('fr-FR')}<p>{m.texte}</p></div>)}</div><select className="w-full border rounded-lg p-2 text-xs" value={gsmMembre?.id || ''} onChange={e=>setGsmAuteur(e.target.value)}>{personnesPresentes.map(p=><option key={p.id} value={p.id}>{p.nom}</option>)}</select><div className="flex gap-2"><input className="flex-1 min-w-0 border rounded-lg p-2 text-xs" disabled={!gsmDiscussionActive || !gsmMembre} value={gsmChat} onChange={e=>setGsmChat(e.target.value)} placeholder="Observation ou proposition…"/><Btn disabled={!gsmDiscussionActive || !gsmMembre} onClick={gsmEnvoyer}>Envoyer</Btn></div></div>
+              </div>
+              <div className="rounded-xl border p-4 space-y-3" style={{borderColor:'#E7C983'}}><h4 className="text-sm font-bold">Proposer une modification de l’ordre du jour</h4><div className="grid grid-cols-1 md:grid-cols-2 gap-2"><select className="border rounded-lg p-2 text-xs" value={gsmProposition.type} onChange={e=>setGsmProposition(p=>({...p,type:e.target.value,pointId:'',titre:''}))}><option value="ajout">Ajouter un point</option><option value="modification">Modifier un point</option><option value="suppression">Retirer un point</option></select>{gsmProposition.type!=='ajout' && <select className="border rounded-lg p-2 text-xs" value={gsmProposition.pointId} onChange={e=>{const cible=agendaPlanifie.find(p=>p.id===e.target.value);setGsmProposition(p=>({...p,pointId:e.target.value,titre:cible?.titre || '',duree:cible?.duree || 10}));}}><option value="">Point concerné</option>{agendaPlanifie.filter(p=>!['ouverture',COMITE_SUIVI_PRECEDENT_ID,COMITE_CLOTURE_ID].includes(p.id)).map(p=><option key={p.id} value={p.id}>{p.titre}</option>)}</select>}{gsmProposition.type!=='suppression' && <><input className="border rounded-lg p-2 text-xs" placeholder="Intitulé" value={gsmProposition.titre} onChange={e=>setGsmProposition(p=>({...p,titre:e.target.value}))}/><input type="number" min="5" max="240" className="border rounded-lg p-2 text-xs" value={gsmProposition.duree} onChange={e=>setGsmProposition(p=>({...p,duree:Math.max(5,Math.min(240,Number(e.target.value)||5))}))}/></>}<input className="border rounded-lg p-2 text-xs" placeholder="Justification" value={gsmProposition.justification} onChange={e=>setGsmProposition(p=>({...p,justification:e.target.value}))}/><Btn disabled={!gsmDiscussionActive || !gsmMembre} onClick={gsmSoumettre}>Soumettre</Btn></div>{(point.modifications || []).map(m=><div key={m.id} className="border rounded-lg p-3 flex flex-wrap items-center gap-2 text-xs" style={{borderColor:C.line}}><Badge tone={m.statut==='Acceptée'?'teal':m.statut==='Rejetée'?'coral':'gold'}>{m.statut}</Badge><span>{m.type} · {m.titre} · {m.auteur} · {m.justification}</span>{m.statut==='Proposée' && <><Btn disabled={!gsmDiscussionActive || !quorumAtteint} onClick={()=>gsmStatuer(m.id,'Acceptée')}>Accepter</Btn><Btn tone="ghost" disabled={!gsmDiscussionActive || !quorumAtteint} onClick={()=>gsmStatuer(m.id,'Rejetée')}>Rejeter</Btn></>}</div>)}</div>
+              <div className="rounded-xl border p-4" style={{borderColor:C.line}}><h4 className="text-sm font-bold">Ordre du jour {gsmAdopte?'adopté':'proposé'}</h4>{agendaPlanifie.map(p=><div key={p.id} className="flex justify-between gap-2 py-2 text-xs"><span>{p.index+1}. {p.titre}</span><span>{p.debut}–{p.fin}</span></div>)}</div>
+            </Card>;
             return <Card key={point.id} className="p-4 md:p-5 min-w-0">
               <div className="flex items-start gap-3 flex-wrap">
                 <div className="w-9 h-9 rounded-xl flex items-center justify-center text-sm font-bold text-white" style={{ background: pointEnCours?.id === point.id ? C.teal : C.navy }}>{point.index + 1}</div>
@@ -43438,7 +43536,7 @@ function Comite({
                 <Badge tone={vote.resultat === 'Adopté' ? 'teal' : vote.resultat === 'Rejeté' ? 'coral' : 'slate'}>{vote.resultat}</Badge>
               </div>
               {ouvert && <div className="mt-4 space-y-4 border-t pt-4" style={{ borderColor: C.line }}>
-                <div className="flex gap-2 flex-wrap items-center"><Btn onClick={() => tournerPoint(point.id, 'demarrer')} disabled={!!point.demarreAt || !!pointEnCours}>Démarrer le point</Btn><Btn tone="ghost" onClick={() => tournerPoint(point.id, 'terminer')} disabled={!point.demarreAt || !!point.termineAt}>Terminer le point</Btn>
+                <div className="flex gap-2 flex-wrap items-center"><Btn onClick={() => tournerPoint(point.id, 'demarrer')} disabled={!!point.demarreAt || !!pointEnCours || !gsmAdopte || !quorumAtteint}>Démarrer le point</Btn><Btn tone="ghost" onClick={() => tournerPoint(point.id, 'terminer')} disabled={!point.demarreAt || !!point.termineAt}>Terminer le point</Btn>
                   {!([COMITE_SUIVI_PRECEDENT_ID, COMITE_CLOTURE_ID].includes(point.id)) && <button type="button" onClick={() => retirerPoint(point.id)} className="text-xs ml-auto" style={{ color: C.coral }}>Retirer ce point</button>}
                 </div>
 
@@ -43851,9 +43949,9 @@ function Comite({
               <Badge tone="navy">{clients.length} portefeuille(s)</Badge>
             </div>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4">
-              <div><Donut data={assetMixAnalyse} size={220} /></div>
+              <div><Donut data={assetMixAllocation} size={220} /></div>
               <div className="space-y-3">
-                {assetMixAnalyse.map((part) => (
+                {assetMixAllocation.map((part) => (
                   <div key={part.name}>
                     <div className="flex justify-between text-xs mb-1">
                       <b>{part.name}</b><span>{part.value.toFixed(1)} %</span>
@@ -43873,11 +43971,48 @@ function Comite({
                       />
                     </div>
                     <p className="text-[11px] mt-1" style={{ color: C.sub }}>
-                      {fmt(Math.round(totalRef * part.value / 100))} {devise} (indicatif)
+                      {fmt(Math.round(part.montant))} {devise} (indicatif)
                     </p>
                   </div>
                 ))}
               </div>
+            </div>
+            <div className="mt-5 pt-4" style={{ borderTop: `1px solid ${C.line}` }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-bold" style={{ color: C.ink }}>Détail de la liquidité</h4>
+                <div className="text-sm font-semibold" style={{ color: C.ink }}>
+                  Liquidité totale : <span style={{ ...F_MONO, color: C.teal }}>{fmt(Math.round(liquiditeEstimee))} {devise}</span>
+                </div>
+              </div>
+              {clients.length > 0 ? (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+                    {ventilationLiquiditeAllocation.map((part) => {
+                      const meta = libellesVentilationLiquidite[part.id];
+                      return (
+                        <div key={part.id} className="min-w-0 rounded-xl border p-3" style={{ borderColor: C.line }}>
+                          <div className="text-sm font-semibold" style={{ color: C.ink }}>{meta.label}</div>
+                          <div className="flex items-baseline justify-between gap-2 flex-wrap mt-2">
+                            <span className="text-base font-bold break-words" style={{ ...F_MONO, color: meta.color }}>
+                              {fmt(part.montantAffiche)} {devise}
+                            </span>
+                            <span className="text-xs font-semibold" style={{ color: C.sub }}>{liquiditeEstimee > 0 ? part.poids.toFixed(1) + ' %' : '—'}</span>
+                          </div>
+                          <div className="h-2 rounded-full overflow-hidden mt-2" style={{ background: '#E8ECF2' }}>
+                            <div className="h-full rounded-full" style={{ width: `${part.poids}%`, background: meta.color }} />
+                          </div>
+                          <p className="text-xs mt-2 leading-relaxed" style={{ color: C.sub }}>{meta.description}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs mt-3" style={{ color: C.sub }}>
+                    Parts de la liquidité totale. Ventilation indicative reprise des affectations du Money Management (maquette), et non d’un relevé certifié des ordres ou des espèces.
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs mt-3" style={{ color: C.sub }}>Aucun portefeuille ne correspond aux filtres.</p>
+              )}
             </div>
           </Card>
 
@@ -44993,7 +45128,7 @@ function Comite({
         <h3 className="font-semibold">Suivi des grandes décisions du comité précédent</h3>
         <p className="text-xs">Comité archivé : {precedentArchive?.date || 'Aucun'} · {precedentArchive?.decisions?.join(' ; ') || 'Aucune décision précédente archivée.'} · Bilan : {seance.sujetPrecedent || 'Non renseigné'}</p>
         <h3 className="font-semibold">Présentation de l’allocation des fonds</h3>
-        <p className="text-xs">{assetMixAnalyse.map((p) => `${p.name} : ${p.value}%`).join(' · ')} · {seance.commentairesAllocation || 'Aucune orientation renseignée.'}</p>
+        <p className="text-xs">{assetMixAllocation.map((p) => `${p.name} : ${p.value}%`).join(' · ')} · {seance.commentairesAllocation || 'Aucune orientation renseignée.'}</p>
         <h3 className="text-lg font-bold mt-5">Synthèse de gestion et périmètre</h3>
         <p className="text-xs">Période : {config.periode} · Date : {config.dateComite} · Gestionnaire : {config.gestionnaire || 'Non renseigné'} · Participants : {participantsTexte || 'Non renseignés'}</p>
         <h4 className="font-semibold">Marchés et allocations</h4>
@@ -45233,6 +45368,28 @@ function ClientForecastReadOnly({portefeuilles,orders=[],devise,goClient}) {
   return <ClientForecastSummary forecast={forecast} devise={devise} settings={settings} source={settings.institutionFlows?'import':clientAlmWithDemo(policy,type,portefeuilles.reduce((a,p)=>a+clientPortfolioValueIn(p,'XOF'),0)).almSource} goClient={goClient} compact/>;
 }
 
+/* Intervention 5 — bilan des avoirs financiers, sans assimiler les engagements ALM à des dettes comptables. */
+function ClientPatrimonialBalance({portefeuilles,orders=[],devise,type}) {
+  const [axis,setAxis]=useState('sgi');
+  const [scope,setScope]=useState('all');
+  const selected=portefeuilles.filter(p=>scope==='all'||String(p.id)===scope);
+  const rows=selected.map(p=>{const value=clientPortfolioValueIn(p,devise),cash=clientCashIn(p,devise);return {p,value,cash,titles:value-cash,reserved:clientReservedCashIn(p,orders,devise),available:clientAvailableCashIn(p,orders,devise)};});
+  const keys=['value','cash','titles','reserved','available'];
+  const sum=rs=>Object.fromEntries(keys.map(k=>[k,rs.reduce((a,r)=>a+r[k],0)]));
+  const total=sum(rows), groups=new Map();
+  rows.forEach(r=>{const name=r.p[axis]||'Non renseigné';groups.set(name,[...(groups.get(name)||[]),r]);});
+  const money=v=>fmt(Math.round(v));
+  const weight=v=>total.value>0?(100*v/total.value).toFixed(1)+' %':'—';
+  const grouped=[...groups].map(([name,rs])=>({name,count:rs.length,...sum(rs)})).sort((a,b)=>b.value-a.value);
+  return <Card className="p-4" style={{color:C.ink,borderColor:C.line}}>
+    <div className="flex flex-wrap items-end justify-between gap-3"><div><Eyebrow>Bilan patrimonial financier</Eyebrow><div className="text-sm font-bold">{CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[type]?.label||'Patrimoine financier'} · {devise}</div><div className="text-xs" style={{color:C.sub}}>Avoirs suivis auprès des intermédiaires, hors actifs et passifs non renseignés.</div></div><label className="text-sm">Périmètre<select className="block rounded-lg border p-2" style={{background:C.card,color:C.ink,borderColor:C.line}} value={scope} onChange={e=>setScope(e.target.value)}><option value="all">Tous les portefeuilles</option>{portefeuilles.map(p=><option key={p.id} value={String(p.id)}>{p.nom}</option>)}</select></label></div>
+    <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mt-4">{[['Patrimoine financier',total.value],['Compte titres',total.titles],['Compte espèces',total.cash],['Espèces réservées',total.reserved],['Espèces disponibles',total.available]].map(([label,v])=><div key={label} className="rounded-xl border p-3" style={{borderColor:C.line}}><div className="text-sm" style={{color:C.sub}}>{label}</div><div className="text-lg font-bold" style={F_MONO}>{money(v)}</div><div className="text-xs" style={{color:C.sub}}>{devise} · {weight(v)}</div></div>)}</div>
+    <div className="flex flex-wrap gap-2 mt-4">{[['sgi','Par SGI'],['pays','Par pays du compte'],['devise','Par devise du compte'],['titulaire','Par titulaire']].map(([k,label])=><button key={k} onClick={()=>setAxis(k)} className="rounded-lg border px-3 py-2 text-sm" style={{borderColor:C.line,background:axis===k?C.teal:C.card,color:axis===k?'#fff':C.ink}}>{label}</button>)}</div>
+    <div className="overflow-x-auto mt-3"><table className="w-full text-sm"><thead><tr>{['Regroupement','Comptes','Titres','Espèces','Réservé','Disponible','Total','Poids'].map(h=><th key={h} className="p-2 text-left" style={{color:C.sub}}>{h}</th>)}</tr></thead><tbody>{grouped.map(r=><tr key={r.name} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2 font-semibold">{r.name}</td><td className="p-2">{r.count}</td>{[r.titles,r.cash,r.reserved,r.available,r.value].map((v,i)=><td key={i} className="p-2 whitespace-nowrap" style={F_MONO}>{money(v)}</td>)}<td className="p-2">{weight(r.value)}</td></tr>)}</tbody></table></div>
+    <div className="mt-3 text-xs" style={{color:C.sub}}>Le patrimoine financier correspond aux titres valorisés et aux espèces. Les engagements institutionnels sont traités dans la politique de placement et les prévisions de trésorerie existantes. Ce bilan ne constitue ni un bilan comptable complet ni une mesure de solvabilité. Les réservations ne sont pas des dettes supplémentaires.</div>
+  </Card>;
+}
+
 /* Intervention 1 — diagnostic autonome, sans modification des allocations existantes. */
 function ClientDiversificationDiagnostic({ portefeuilles, devise }) {
   const [open, setOpen] = useState(false);
@@ -45267,7 +45424,7 @@ function ClientDiversificationDiagnostic({ portefeuilles, devise }) {
   const alerts = stats.flatMap(s=>s.g.filter(r=>r.name!=='Non renseigné' && r.pct>threshold).map(r=>({...r,key:s.key})));
   const pct = n => n.toFixed(1)+' %';
   return <Card className="p-4" style={{borderColor:C.line}}>
-    <div className="flex items-center justify-between gap-3 flex-wrap"><div><Eyebrow>Analyse du patrimoine</Eyebrow><div className="text-sm font-bold" style={{color:C.ink}}>Diversification et concentrations</div><div className="text-xs" style={{color:C.sub}}>Diagnostic indicatif · {score===null?'Score indisponible':`${score.toFixed(1)} / 100`} · {alerts.length} alertes indicatives</div></div><Btn tone="ghost" onClick={()=>setOpen(v=>!v)}>{open?'Réduire':'Voir le diagnostic'}</Btn></div>
+    <div className="flex items-center justify-between gap-3 flex-wrap"><div><Eyebrow>Analyse du patrimoine</Eyebrow><div className="text-sm font-bold" style={{color:C.ink}}>Diversification et concentrations du patrimoine financier</div><div className="text-xs" style={{color:C.sub}}>Diagnostic indicatif · {score===null?'Score indisponible':`${score.toFixed(1)} / 100`} · {alerts.length} alertes indicatives</div></div><Btn tone="ghost" onClick={()=>setOpen(v=>!v)}>{open?'Réduire':'Voir le diagnostic'}</Btn></div>
     {open && <div className="mt-4 space-y-4">
       <div className="flex flex-wrap items-end gap-3 text-xs">
         <label>Profil d’analyse<select className="block border rounded-lg p-2" value={profile} onChange={e=>setProfile(e.target.value)}><option value="institution">Institutionnel</option><option value="particulier">Particulier</option></select></label>
@@ -45300,9 +45457,7 @@ function ClientCollapsibleSection({ title, children }) {
 }
 
 function ClientFutureCapacity({forecast,settings,portefeuilles,devise,liquiditeDisponible,type}) {
-  const [extra,setExtra]=useState({});
   const [showMonths,setShowMonths]=useState(false);
-  const [showInputs,setShowInputs]=useState(false);
   const labels={amortissements:'Remboursements de principal / amortissements',couponsInterets:'Intérêts et coupons',dividendes:'Dividendes',distributions:'Distributions OPCVM / FCTC',loyers:'Loyers',produitsCession:'Produits de cession programmés',autres:'Autres encaissements financiers'};
   const keys=Object.keys(labels);
   const money=v=>`${fmt(convertCurrency(v,'XOF',devise))} ${devise}`;
@@ -45319,7 +45474,7 @@ function ClientFutureCapacity({forecast,settings,portefeuilles,devise,liquiditeD
   const scheduled=flows.filter(f=>f.month>=1&&f.month<=months);
   const overdue=flows.filter(f=>f.month<=0);
   const rows=forecast.rows.map(r=>{
-    const byType=Object.fromEntries(keys.map(k=>[k,scheduled.filter(f=>f.month===r.month&&f.key===k).reduce((a,f)=>a+f.xof,0)+(r.month>0?Math.max(0,Number(extra[`${r.month}:${k}`])||0):0)]));
+    const byType=Object.fromEntries(keys.map(k=>[k,scheduled.filter(f=>f.month===r.month&&f.key===k).reduce((a,f)=>a+f.xof,0)]));
     const financial=Object.values(byType).reduce((a,b)=>a+b,0);
     return {...r,byType,financial,financialRetained:financial*rate};
   });
@@ -45339,11 +45494,165 @@ function ClientFutureCapacity({forecast,settings,portefeuilles,devise,liquiditeD
     <div className="mt-4 text-sm font-bold">Composition des encaissements futurs</div>
     <div className="overflow-x-auto mt-2"><table className="w-full text-sm text-left"><thead><tr><th className="p-2">Nature du flux</th><th className="p-2 text-right">Montant brut</th><th className="p-2 text-right">Montant retenu</th></tr></thead><tbody><tr><td className="p-2">{externalLabel}<ClientForecastIndicatorInfo label={externalLabel} note="Flux externes issus des hypothèses ALM ou du fichier institutionnel importé. Ils excluent les flux SGI." anchored/></td><td className="p-2 text-right">{money(forecast.gross)}</td><td className="p-2 text-right">{money(forecast.incoming)}</td></tr>{keys.map(k=>{const v=rows.reduce((a,r)=>a+r.byType[k],0);return <tr key={k} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2">{labels[k]}<ClientForecastIndicatorInfo label={labels[k]} note={k==='amortissements'?'Capital restitué par les titres à échéance ou selon leur tableau d’amortissement ; distinct des intérêts.':k==='produitsCession'?'Uniquement cessions explicitement programmées ; aucune vente automatique supposée.':'Encaissements datés des portefeuilles et compléments de simulation saisis, sans double comptage.'} anchored/></td><td className="p-2 text-right">{money(v)}</td><td className="p-2 text-right">{money(v*rate)}</td></tr>;})}<tr className="font-bold" style={{borderTop:`2px solid ${C.line}`}}><td className="p-2">Total</td><td className="p-2 text-right">{money(gross)}</td><td className="p-2 text-right">{money(retained)}</td></tr></tbody></table></div>
     <div className="text-xs mt-2" style={{color:C.sub}}>{scheduled.length} tombée(s) datée(s) retenue(s) · {overdue.length} flux antérieur(s) ou du mois de référence exclu(s), à rapprocher du compte espèces. Les échéances absentes ne sont pas inventées. Les flux de démonstration SGI restent fictifs.</div>
-    <div className="flex gap-2 flex-wrap mt-3"><Btn tone="ghost" onClick={()=>setShowInputs(v=>!v)}>{showInputs?'Masquer':'Simuler des flux financiers complémentaires'}</Btn><Btn tone="ghost" onClick={()=>setShowMonths(v=>!v)}>{showMonths?'Masquer':'Voir'} l’échéancier mensuel</Btn></div>
-    {showInputs&&<div className="border rounded-xl p-3 mt-3" style={{borderColor:C.line}}><div className="text-sm font-bold">Hypothèses complémentaires · XOF</div><div className="text-xs my-2">Saisir uniquement les flux non déjà présents dans les échéanciers SGI ou les recettes externes. Hypothèses locales, non contractuelles. Aucun ordre ni compte n’est modifié.</div><div className="flex gap-2 flex-wrap mb-2"><Btn tone="ghost" onClick={()=>{const a=forecast.rows[0].assets;setExtra({[`${Math.min(6,months)}:amortissements`]:Math.round(a*.05),[`${Math.min(3,months)}:couponsInterets`]:Math.round(a*.01),[`${Math.min(9,months)}:dividendes`]:Math.round(a*.005)});}}>Charger un exemple fictif</Btn><Btn tone="ghost" onClick={()=>setExtra({})}>Réinitialiser</Btn></div><div className="overflow-x-auto"><table className="text-xs w-full"><thead><tr><th>Mois</th>{keys.map(k=><th key={k} className="p-2">{labels[k]}</th>)}</tr></thead><tbody>{rows.slice(1).map(r=><tr key={r.month}><td className="p-2">{clientFlowMonthLabel(base+r.month)}</td>{keys.map(k=><td key={k} className="p-1"><input aria-label={`${labels[k]} mois ${r.month}`} type="number" min="0" step="1000" className="border rounded p-1 w-28" value={extra[`${r.month}:${k}`]??''} placeholder="0" onChange={e=>setExtra(s=>({...s,[`${r.month}:${k}`]:e.target.value===''?'':Math.max(0,Number(e.target.value)||0)}))}/></td>)}</tr>)}</tbody></table></div></div>}
+    <div className="flex gap-2 flex-wrap mt-3"><Btn tone="ghost" onClick={()=>setShowMonths(v=>!v)}>{showMonths?'Masquer':'Voir'} l’échéancier mensuel</Btn></div>
     {showMonths&&<div className="overflow-x-auto mt-3"><table className="w-full text-xs text-right"><thead><tr>{['Mois','Recettes externes retenues','Flux financiers retenus','Décaissements','Trésorerie finale','Réserve','Solde après réserve'].map(x=><th key={x} className="p-2">{x}</th>)}</tr></thead><tbody>{timeline.map(r=><tr key={r.month} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2">{r.month?clientFlowMonthLabel(base+r.month):'Départ'}</td>{[r.incoming,r.financialRetained,r.out,r.combinedBalance,r.reserve,r.combinedNet].map((v,i)=><td key={i} className="p-2" style={{color:v<0?C.coral:C.ink}}>{money(v)}</td>)}</tr>)}</tbody></table></div>}
     <div className="text-xs mt-3" style={{color:C.sub}}>Note : cette projection élargie complète la projection ALM externe existante. Les critères de réinvestissement, les limites d’allocation et les placements programmés doivent être contrôlés séparément. Un excédent futur ne permet pas d’envoyer une IOI aujourd’hui. Aucun rendement futur ni variation de change implicite.</div>
   </Card>;
+}
+
+// Intervention 2 — lecture des données existantes, hypothèses séparées des observations.
+function ClientPerformanceCosts({ portefeuilles, devise }) {
+  const asOf=formatIsoLocalDate(AUJOURDHUI), ytdStart=asOf.slice(0,4)+'-01-01';
+  const [start,setStart]=useState(ytdStart);
+  const validPeriod=Boolean(start)&&start<=asOf;
+  const isYtd=start===ytdStart;
+  const [scope,setScope]=useState('all');
+  const [rate,setRate]=useState('7');
+  const [fee,setFee]=useState('1');
+  const [tax,setTax]=useState('0');
+  const [inflation,setInflation]=useState('3');
+  const [years,setYears]=useState('10');
+  const [benchmark,setBenchmark]=useState('');
+  const selected=portefeuilles.filter(p=>scope==='all'||p.id===scope);
+  const total=selected.reduce((s,p)=>s+clientPortfolioValueIn(p,devise),0);
+  const rows=selected.map(p=>{const value=clientPortfolioValueIn(p,devise); const weight=total>0?value/total:0; const perf=!isYtd||p.perfYtd==null||p.perfYtd===''?null:Number(p.perfYtd);return {p,value,weight,perf,contribution:Number.isFinite(perf)?weight*perf:null};}).sort((a,b)=>(b.contribution??-Infinity)-(a.contribution??-Infinity));
+  const perf=total>0&&rows.every(r=>r.contribution!==null)?rows.reduce((s,r)=>s+r.contribution,0):null;
+  const ids=new Set(selected.map(p=>p.id));
+  const movements=clientGetImportedMovements().filter(m=>{const d=clientHistoryEventDateIso(m.dateReglement||m.dateOperation);return validPeriod&&ids.has(m.portefeuilleId)&&d>=start&&d<=asOf&&/^(comptabilis[ée]|ex[ée]cut[ée]|r[ée]gl[ée]|valid[ée])$/i.test(m.statut||'');});
+  const costRows=selected.map(p=>{const ms=movements.filter(m=>m.portefeuilleId===p.id); const sum=k=>ms.reduce((s,m)=>s+convertCurrency(Number(m[k]||0),m.devise,devise),0);return {p,n:ms.length,sgi:sum('fraisSgi'),market:sum('fraisMarche'),tax:sum('taxes')};});
+  const money=v=>v==null?'Indisponible':`${fmt(Math.round(v))} ${devise}`;
+  const pct=v=>v==null||!Number.isFinite(v)?'Indisponible':`${v.toFixed(2)} %`;
+  const valid=[rate,fee,tax,inflation,years].every(v=>v!==''&&Number.isFinite(Number(v)))&&Number(rate)>-100&&Number(fee)>=0&&Number(fee)<=100&&Number(tax)>=0&&Number(tax)<=100&&Number(inflation)>-100&&Number(years)>=1&&Number(years)<=50&&Number.isInteger(Number(years));
+  const gross=Number(rate)/100, net=(1+gross)*(1-Number(fee)/100)-1, after=net-Math.max(net,0)*Number(tax)/100, real=(1+after)/(1+Number(inflation)/100)-1;
+  const grossEnd=total*(1+gross)**Number(years), feeEnd=total*(1+net)**Number(years), netEnd=total*(1+after)**Number(years);
+  const inputStyle={background:C.card,color:C.ink,borderColor:C.line};
+  const tableStyle={color:C.ink};
+  const field=(label,value,set,min,max,step='0.1')=><label className="text-xs font-semibold" style={{color:C.ink}}>{label}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>set(e.target.value)} className="block w-full rounded-lg border p-2 mt-1" style={inputStyle}/></label>;
+  const tile=(label,value)=><div className="rounded-xl border p-3" style={{borderColor:C.line,background:C.card}}><div className="text-xs" style={{color:C.sub}}>{label}</div><div className="text-lg font-bold" style={{color:C.ink}}>{value}</div></div>;
+  return <div className="space-y-4" style={{color:C.ink}}>
+    <Card className="p-4"><div className="flex flex-wrap items-center justify-between gap-3"><Eyebrow>Analyse de rentabilité · {isYtd?'YTD':'Période personnalisée'}</Eyebrow><select value={scope} onChange={e=>setScope(e.target.value)} className="rounded-lg border p-2 text-sm" style={inputStyle}><option value="all">Tous les portefeuilles</option>{portefeuilles.map(p=><option key={p.id} value={p.id}>{p.sgi} · {p.nom}</option>)}</select></div>
+    <div className="flex flex-wrap items-end gap-3 mt-3"><label className="text-sm font-semibold" style={{color:C.ink}}>Date de début d’analyse<input type="date" max={asOf} value={start} onChange={e=>{setStart(e.target.value);setBenchmark('');}} className="block rounded-lg border p-2 mt-1" style={inputStyle}/></label><div className="text-sm" style={{color:C.sub}}>Date de fin : {asOf}</div><button type="button" onClick={()=>{setStart(ytdStart);setBenchmark('');}} className="rounded-lg border px-3 py-2 text-sm" style={inputStyle}>Revenir au YTD</button></div>
+    {!validPeriod?<p className="text-sm mt-2" style={{color:C.coral}}>Sélectionnez une date de début valide, au plus tard à la date de fin.</p>:!isYtd?<p className="text-sm mt-2" style={{color:C.sub}}>Les performances historiques sur cette période ne sont pas disponibles dans les données de démonstration. Les frais et taxes importés sont filtrés sur la période sélectionnée ; les valeurs et poids restent ceux du patrimoine actuel.</p>:null}
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">{tile('Patrimoine actuel',money(total))}{tile(isYtd?'Performance YTD pondérée indicative':'Performance sur la période',pct(perf))}{tile('Écart au benchmark saisi (points)',benchmark!==''&&Number.isFinite(Number(benchmark))&&perf!==null?(perf-Number(benchmark)).toFixed(2):'Indisponible')}</div>
+    <div className="mt-3 max-w-xs">{field(isYtd?'Benchmark YTD (%) · hypothèse manuelle':'Benchmark de la période (%) · hypothèse manuelle',benchmark,setBenchmark,-100,10000)}</div>
+    <p className="text-xs mt-3" style={{color:C.sub}}>Pondération par les valeurs actuelles, non assimilable à une attribution historique exacte ni à un TWR. Les performances sources ne précisent pas systématiquement leur traitement des frais et des impôts.</p>
+    <div className="overflow-x-auto mt-3"><table className="w-full text-sm text-left" style={tableStyle}><thead><tr>{['Portefeuille / SGI','Valeur','Poids',isYtd?'YTD':'Performance période','Contribution (points)'].map(x=><th key={x} className="p-2">{x}</th>)}</tr></thead><tbody>{rows.map(r=><tr key={r.p.id} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2">{r.p.nom}<div className="text-xs" style={{color:C.sub}}>{r.p.sgi}</div></td><td className="p-2">{money(r.value)}</td><td className="p-2">{pct(r.weight*100)}</td><td className="p-2">{pct(r.perf)}</td><td className="p-2">{r.contribution===null?'Indisponible':r.contribution.toFixed(2)}</td></tr>)}</tbody></table></div>
+    <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mt-4">{['TWR','TRI','Sharpe','Sortino','Maximum Drawdown'].map(x=><div key={x}>{tile(x,'Indisponible')}</div>)}</div><p className="text-xs mt-2" style={{color:C.sub}}>Ces indicateurs nécessitent des séries de valorisations fiables, des flux externes datés et, selon le ratio, un taux sans risque ou un rendement cible. Aucun résultat n’est fabriqué à partir du graphique de démonstration.</p></Card>
+    <Card className="p-4"><Eyebrow>Frais et fiscalité · mouvements SGI importés</Eyebrow><div className="overflow-x-auto mt-3"><table className="w-full text-sm text-left" style={tableStyle}><thead><tr>{['SGI / portefeuille','Mouvements','Frais SGI','Frais marché','Taxes / retenues','Total déclaré'].map(x=><th key={x} className="p-2">{x}</th>)}</tr></thead><tbody>{costRows.map(r=><tr key={r.p.id} style={{borderTop:`1px solid ${C.line}`}}><td className="p-2">{r.p.sgi}<div className="text-xs" style={{color:C.sub}}>{r.p.nom}</div></td><td className="p-2">{r.n}</td>{[r.sgi,r.market,r.tax,r.sgi+r.market+r.tax].map((v,i)=><td key={i} className="p-2">{money(r.n?v:null)}</td>)}</tr>)}</tbody></table></div><p className="text-xs mt-3" style={{color:C.sub}}>Période : {start} au {asOf}. Montants déclarés sur les mouvements comptabilisés, non exhaustifs. Courtage, garde, tenue de compte, gestion OPCVM/SGO, souscription-rachat, transfert et change ne sont pas ventilés lorsqu’ils ne sont pas identifiés dans la source. Une absence de mouvement ne signifie pas absence de frais.</p></Card>
+    <Card className="p-4"><Eyebrow>Impact à long terme · simulation illustrative</Eyebrow><div className="grid grid-cols-2 md:grid-cols-5 gap-3 mt-3">{field('Rendement brut annuel (%)',rate,setRate,-99,100)}{field('Frais annuels (%)',fee,setFee,0,100)}{field('Impôt sur gain positif (%)',tax,setTax,0,100)}{field('Inflation annuelle (%)',inflation,setInflation,-99,100)}{field('Horizon (années)',years,setYears,1,50,'1')}</div>{valid?<><div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">{tile('Brut annuel',pct(gross*100))}{tile('Net de frais',pct(net*100))}{tile('Net après impôt',pct(after*100))}{tile('Rendement réel',pct(real*100))}{tile('Capital sans frais ni impôt',money(grossEnd))}{tile('Capital net de frais',money(feeEnd))}{tile('Capital après impôt',money(netEnd))}{tile('Impact cumulé des frais seuls',money(grossEnd-feeEnd))}</div></>:<p className="text-sm mt-3" style={{color:C.coral}}>Vérifiez les hypothèses et l’horizon entier de 1 à 50 ans.</p>}<p className="text-xs mt-3" style={{color:C.sub}}>Hypothèses modifiables, sans apports ni retraits, capitalisation annuelle, frais proportionnels au capital après rendement, impôt annuel simplifié sur le gain positif net de frais. Aucun régime fiscal national n’est présumé. Les montants projetés sont nominaux.</p></Card>
+  </div>;
+}
+
+// Navigation locale de la Vue consolidée : montage au premier accès,
+// puis conservation des panneaux pour préserver filtres, dates et saisies.
+function ClientConsolidatedTabs({
+  patrimoine, performance, tresorerie, politique, opportunites,
+  policyAlertCount = 0, allocationAlertCount = 0,
+}) {
+  const tabs = [
+    { id: 'patrimoine', label: 'Patrimoine & allocation', icon: Briefcase, content: patrimoine },
+    { id: 'performance', label: 'Performance & historique', icon: TrendingUp, content: performance },
+    { id: 'tresorerie', label: 'Trésorerie & flux futurs', icon: Droplets, content: tresorerie },
+    { id: 'politique', label: 'Politique & conformité', icon: Scale, content: politique },
+    { id: 'opportunites', label: 'Opportunités', icon: Star, content: opportunites },
+  ];
+  const [active, setActive] = useState('patrimoine');
+  const [visited, setVisited] = useState(() => new Set(['patrimoine']));
+  const prefix = useId();
+  const anchorRef = useRef(null);
+  const buttonRefs = useRef({});
+  const shouldReturnToTabs = useRef(false);
+
+  const activate = (id) => {
+    if (id === active) return;
+    shouldReturnToTabs.current = (anchorRef.current?.getBoundingClientRect().top ?? 0) < 0;
+    setVisited(previous => previous.has(id) ? previous : new Set([...previous, id]));
+    setActive(id);
+  };
+
+  useEffect(() => {
+    if (!shouldReturnToTabs.current) return;
+    shouldReturnToTabs.current = false;
+    anchorRef.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
+  }, [active]);
+
+  const navigateByKeyboard = (event, index) => {
+    let next;
+    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+    else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = tabs.length - 1;
+    else return;
+    event.preventDefault();
+    const id = tabs[next].id;
+    activate(id);
+    buttonRefs.current[id]?.focus();
+  };
+
+  const hasAlerts = policyAlertCount > 0 || allocationAlertCount > 0;
+
+  return (
+    <div className="min-w-0">
+      <div ref={anchorRef} aria-hidden="true" />
+      <div
+        className="sticky top-0 z-30 rounded-xl border mb-4 p-1.5 shadow-sm"
+        style={{background:C.card, borderColor:C.line}}
+      >
+        <div
+          role="tablist"
+          aria-label="Rubriques de la vue consolidée"
+          aria-orientation="horizontal"
+          className="flex gap-1.5 overflow-x-auto"
+        >
+          {tabs.map((tab, index) => {
+            const isActive = tab.id === active;
+            const Icon = tab.icon;
+            const showAlert = tab.id === 'politique' && hasAlerts;
+            return (
+              <button
+                key={tab.id}
+                ref={element => { buttonRefs.current[tab.id] = element; }}
+                id={prefix + '-tab-' + tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                aria-controls={prefix + '-panel-' + tab.id}
+                aria-label={showAlert ? tab.label + ' : ' + policyAlertCount + ' écarts de politique, ' + allocationAlertCount + ' écarts aux bornes globales (non additionnés)' : tab.label}
+                tabIndex={isActive ? 0 : -1}
+                onClick={() => activate(tab.id)}
+                onKeyDown={event => navigateByKeyboard(event, index)}
+                className="flex-1 shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-2 px-3 py-3 rounded-lg text-sm transition-colors"
+                style={{
+                  color: isActive ? C.ink : C.sub,
+                  background: isActive ? C.bg : C.card,
+                  border: '1px solid ' + (isActive ? C.line : 'transparent'),
+                  borderBottom: '3px solid ' + (isActive ? C.gold : 'transparent'),
+                  fontWeight: isActive ? 700 : 500,
+                }}
+              >
+                <Icon size={16} aria-hidden="true" style={{color:isActive ? C.gold : C.sub}} />
+                {tab.label}
+                {showAlert && <span className="inline-flex items-center gap-1 font-semibold" style={{color:C.coral}} title={policyAlertCount + ' écarts de politique ; ' + allocationAlertCount + ' écarts aux bornes globales'}><AlertTriangle size={14} aria-hidden="true" />À examiner</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      {tabs.map(tab => (
+        <div
+          key={tab.id}
+          role="tabpanel"
+          id={prefix + '-panel-' + tab.id}
+          aria-labelledby={prefix + '-tab-' + tab.id}
+          hidden={active !== tab.id}
+          style={{display:active === tab.id ? undefined : 'none'}}
+          className="min-w-0 space-y-5"
+        >
+          {visited.has(tab.id) ? tab.content : null}
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
@@ -47386,76 +47695,26 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         </Card>
       </div>
 
-      {clientHasForecast(typeInstitution)&&<ClientCollapsibleSection title="Prévisions de trésorerie"><ClientForecastSummary forecast={forecast} devise={devise} settings={forecastSettings} update={updateForecastSettings} goClient={goClient} source={forecastSettings.institutionFlows?'import':politiqueHorizonsNormalisee.almSource} type={typeInstitution}/></ClientCollapsibleSection>}
-      <ClientCollapsibleSection title="Portefeuilles par SGI et allocation consolidée">
-      <div className="grid grid-cols-3 gap-4">
-        <Card className="col-span-2 p-0 overflow-hidden">
-          <div className="p-4 flex items-center justify-between">
-            <div>
-              <Eyebrow>Mes portefeuilles par SGI</Eyebrow>
-              <div className="text-xs" style={{ color: C.sub }}>
-                Intitulé du titulaire, valeur, performance et liquidité par intermédiaire.
-              </div>
-            </div>
-            <button
-              onClick={() => goClient('client-portfolios')}
-              className="text-xs font-semibold"
-              style={{ color: C.navy }}
-            >
-              Voir le détail →
-            </button>
+      <ClientConsolidatedTabs
+        policyAlertCount={conformitePolitiquePlacement.alerts.length}
+        allocationAlertCount={alertesLimites.length}
+        patrimoine={<>
+          <ClientCollapsibleSection title="Portefeuilles par SGI et allocation consolidée">
+      <ClientPatrimonialBalance portefeuilles={portefeuilles} orders={orders} devise={devise} type={typeInstitution}/>
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 mt-4">
+        <Card className="xl:col-span-2 p-0 overflow-hidden">
+          <div className="p-4 flex items-center justify-between gap-3">
+            <div><Eyebrow>Mes portefeuilles par SGI</Eyebrow><div className="text-sm" style={{color:C.sub}}>Avoirs, poids patrimonial, performance et disponibilité par compte.</div></div>
+            <button onClick={()=>goClient('client-portfolios')} className="text-sm font-semibold" style={{color:C.indigo}}>Voir le détail →</button>
           </div>
-          <table className="w-full">
-            <thead style={{ background: '#FAFAFC' }}>
-              <tr>
-                <Th>Portefeuille / titulaire</Th>
-                <Th>SGI / pays</Th>
-                <Th>Marché</Th>
-                <Th>Valeur</Th>
-                <Th>Perf. YTD</Th>
-                <Th>Liquidité</Th>
-              </tr>
-            </thead>
-            <tbody>
-              {portefeuilles.map((portefeuille) => (
-                <tr
-                  key={portefeuille.id}
-                  style={{ borderTop: `1px solid ${C.line}` }}
-                >
-                  <Td>
-                    <div className="font-semibold">{portefeuille.nom}</div>
-                    <div className="text-[10px]" style={{ color: C.sub }}>
-                      {portefeuille.titulaire || CLIENT_GESTION_LIBRE.nom}
-                    </div>
-                  </Td>
-                  <Td>
-                    <div className="font-semibold">{portefeuille.sgi}</div>
-                    <div className="text-xs" style={{ color: C.sub }}>
-                      {portefeuille.pays}
-                    </div>
-                  </Td>
-                  <Td>
-                    <Badge tone="navy">
-                      {portefeuille.marche} · {portefeuille.devise}
-                    </Badge>
-                  </Td>
-                  <Td mono>
-                    {fmt(
-                      Math.round(clientPortfolioValueIn(portefeuille, devise))
-                    )}{' '}
-                    {devise}
-                  </Td>
-                  <Td>
-                    <Pct v={portefeuille.perfYtd} />
-                  </Td>
-                  <Td mono>
-                    {fmt(Math.round(clientCashIn(portefeuille, devise)))}{' '}
-                    {devise}
-                  </Td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="overflow-x-auto"><table className="w-full text-sm">
+            <thead style={{background:C.card}}><tr>{['Portefeuille / titulaire','SGI / pays','Marché / devise','Compte titres','Compte espèces','Patrimoine','Poids','Perf. YTD','Réservé','Disponible'].map(h=><th key={h} className="px-3 py-3 text-left whitespace-nowrap" style={{color:C.sub}}>{h}</th>)}</tr></thead>
+            <tbody>{portefeuilles.map(p=>{const value=clientPortfolioValueIn(p,devise),cash=clientCashIn(p,devise);return <tr key={p.id} style={{borderTop:`1px solid ${C.line}`}}>
+              <td className="p-3"><b>{p.nom}</b><div style={{color:C.sub}}>{p.titulaire||CLIENT_GESTION_LIBRE.nom}</div></td><td className="p-3"><b>{p.sgi}</b><div style={{color:C.sub}}>{p.pays}</div></td><td className="p-3">{p.marche} · {p.devise}</td>
+              {[value-cash,cash,value].map((v,i)=><td key={i} className="p-3 whitespace-nowrap" style={F_MONO}>{fmt(Math.round(v))}</td>)}
+              <td className="p-3">{patrimoine>0?(100*value/patrimoine).toFixed(1)+' %':'—'}</td><td className="p-3"><Pct v={p.perfYtd}/></td><td className="p-3 whitespace-nowrap" style={F_MONO}>{fmt(Math.round(clientReservedCashIn(p,orders,devise)))}</td><td className="p-3 whitespace-nowrap" style={F_MONO}>{fmt(Math.round(clientAvailableCashIn(p,orders,devise)))}</td>
+            </tr>})}</tbody><tfoot><tr style={{borderTop:`2px solid ${C.line}`,color:C.ink}} className="font-bold"><td colSpan={3} className="p-3">Total consolidé · {devise}</td>{[patrimoine-liquiditeTotale,liquiditeTotale,patrimoine].map((v,i)=><td key={i} className="p-3 whitespace-nowrap">{fmt(Math.round(v))}</td>)}<td className="p-3">{patrimoine>0?'100 %':'—'}</td><td className="p-3"><Pct v={perfPonderee}/></td><td className="p-3">{fmt(Math.round(liquiditeReservee))}</td><td className="p-3">{fmt(Math.round(liquiditeDisponible))}</td></tr></tfoot>
+          </table></div><div className="p-3 text-xs" style={{color:C.sub}}>Montants convertis en {devise}. La liquidité réservée est incluse dans le compte espèces, et non ajoutée au patrimoine.</div>
         </Card>
 
         <div className="space-y-4">
@@ -47562,87 +47821,10 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
       </ClientCollapsibleSection>
 
-      <ClientCollapsibleSection title="Politique de placement · horizons de ressources">
-      <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div>
-            <Eyebrow>Politique de placement · horizons de ressources</Eyebrow>
-            <div className="text-sm font-bold" style={{ color: C.ink }}>
-              {CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[typeInstitution]?.label} · Ressources Court / Moyen / Long terme
-            </div>
-            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
-              Ressources cibles, engagements saisis et placements détenus par horizon estimé. Les horizons des positions sont indicatifs, non des affectations comptables certifiées.
-            </div>
-          </div>
-          <button
-            type="button"
-            className="text-[10px] font-semibold"
-            style={{ color: C.indigo }}
-            onClick={ouvrirParametrage}
-          >
-            Modifier la politique →
-          </button>
-        </div>
-        <div className="mt-3 p-3 rounded-xl border" style={{borderColor:C.line}}>
-          <div className="text-xs font-bold" style={{color:C.ink}}>Allocation cible par devise · patrimoine global</div>
-          <div className="flex flex-wrap gap-3 mt-2">{(politiqueHorizons.currencyTargets || []).map(row=><div key={row.code} className="text-xs" style={{color:C.sub}}><b style={{color:C.ink}}>{row.code} · {Number(row.pct).toFixed(2)} %</b> — {fmt(patrimoine*Number(row.pct)/100)} {devise}</div>)}</div>
-        </div>
-        <div className="grid grid-cols-3 gap-3 mt-3">
-          {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
-            const pct = Number(
-              politiqueHorizonsNormalisee.ressourcesPct[horizon.id] || 0
-            );
-            return (
-              <div
-                key={horizon.id}
-                className="p-3 rounded-xl border"
-                style={{ borderColor: C.line, background: '#FAFBFD' }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold" style={{ color: C.ink }}>
-                    {horizon.label}
-                  </span>
-                  <Badge tone={horizon.id === 'court' ? 'teal' : horizon.id === 'moyen' ? 'gold' : 'navy'}>
-                    {pct.toFixed(2)} %
-                  </Badge>
-                </div>
-                <div className="text-[9px] mt-1 font-semibold" style={{ color: C.gold }}>
-                  {horizon.plage}
-                </div>
-                <div className="text-[9px] mt-1" style={{ color: C.sub }}>
-                  Enveloppe cible <ClientForecastIndicatorInfo label={"Enveloppe cible"} note={"Montant théorique des ressources affectées à cet horizon selon la politique de placement. Calcul : patrimoine consolidé × pourcentage cible de cet horizon."} anchored /> : {fmt(Math.round((patrimoine * pct) / 100))} {devise}
-                </div>
-                <div className="text-[10px] mt-2" style={{color:C.sub}}>{clientAlmProfile(typeInstitution).context[CLIENT_PLACEMENT_HORIZONS.indexOf(horizon)]}</div>
-                {(() => {
-                  const row = politiqueHorizonsNormalisee.engagements?.[horizon.id];
-                  const entered = clientAlmIsEntered(row,typeInstitution);
-                  const need = convertCurrency(clientAlmNeed(row,typeInstitution).need,'XOF',devise);
-                  const target = patrimoine*pct/100;
-                  const actual = conformitePolitiquePlacement.horizonSummary.find(h=>h.id===horizon.id)?.actualAmount || 0;
-                  return <div className="mt-3 space-y-1 text-[10px]" style={{color:C.ink}}>
-                    {politiqueHorizonsNormalisee.almSource === 'demo' && <div style={{color:C.sub}}>Hypothèses fictives · simulation</div>}
-                    {forecast&&<ClientHorizonForecast key={`${typeInstitution}-${horizon.id}`} horizon={forecast.horizons.find(item=>item.id===horizon.id)} settings={forecastSettings} target={target} devise={devise} />}
-                    <div>Besoin net <ClientForecastIndicatorInfo label={"Besoin net"} note={"Besoin de financement issu des hypothèses ALM renseignées dans la politique de placement, avant ajustement par le scénario. Calcul : max(0 ; décaissements − encaissements bruts + marge de sécurité)."} anchored /> : <b>{entered ? `${fmt(need)} ${devise}` : 'Non renseigné'}</b></div>
-                    <div>Écart cible / besoin <ClientForecastIndicatorInfo label={"Écart cible / besoin"} note={"Enveloppe cible − besoin net ALM. Positif : cible supérieure au besoin ; négatif : ressources cibles insuffisantes ; nul : équilibre. Ne mesure pas la liquidité réelle."} anchored /> : <b style={{color:target>=need?C.teal:C.coral}}>{entered?`${fmt(target-need)} ${devise}`:'—'}</b></div>
-                    <div>Taux de couverture cible <ClientForecastIndicatorInfo label={"Taux de couverture cible"} note={"Enveloppe cible ÷ besoin net ALM × 100. Au-dessus de 100 % : cible supérieure au besoin ; en dessous : couverture théorique insuffisante. Si le besoin est nul, le ratio ne s’applique pas. Ce ratio ne mesure pas la couverture effective par les actifs."} anchored /> : <b style={{color:entered && target<need?C.coral:C.teal}}>{!entered?'—':need>0?`${(target/need*100).toFixed(1)} %`:'Aucun besoin'}</b></div>
-                    <div>Placements estimés <ClientForecastIndicatorInfo label={"Placements estimés"} note={"Somme des montants des positions attribuées à cet horizon dans le calcul de conformité de la politique. Ce montant estimé ne correspond pas nécessairement à des liquidités mobilisables à cette échéance."} anchored /> : <b>{fmt(actual)} {devise}</b></div>
-                    <div>Écart placements / cible <ClientForecastIndicatorInfo label={"Écart placements / cible"} note={"Placements estimés − enveloppe cible. Positif : allocation supérieure à la cible ; négatif : allocation inférieure ; nul : alignement. La couleur indique le signe, sans remplacer les contrôles de conformité et leur tolérance."} anchored /> : <b style={{color:actual<target?C.coral:actual>target?C.teal:C.sub}}>{fmt(actual-target)} {devise}</b></div>
-                    <div className="mt-2 pt-2" style={{borderTop:`1px solid ${C.line}`}}><b>Composition des placements</b></div>
-                    {Object.entries(conformitePolitiquePlacement.horizonByClass[horizon.id] || {}).filter(([,amount])=>amount>0).sort((a,b)=>b[1]-a[1]).map(([classe,amount])=><div key={classe} className="flex justify-between gap-2"><span>{classe}</span><span style={F_MONO}>{fmt(amount)} · {actual>0?(amount/actual*100).toFixed(1):'0'}%</span></div>)}
-                    {actual===0&&<div>Aucun placement identifié.</div>}
-                  </div>;
-                })()}
-              </div>
-            );
-          })}
-        </div>
-      </Card>
-
-      </ClientCollapsibleSection>
-
-      <ClientDiversificationDiagnostic portefeuilles={portefeuilles} devise={devise} />
-
-      <ClientCollapsibleSection title="Historique du patrimoine">
+          <ClientDiversificationDiagnostic portefeuilles={portefeuilles} devise={devise} />
+        </>}
+        performance={<>
+          <ClientCollapsibleSection title="Historique du patrimoine">
       <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div className="p-4 flex items-start justify-between gap-4 flex-wrap">
           <div>
@@ -48123,7 +48305,106 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
 
       </ClientCollapsibleSection>
 
-      <Card className="p-0 overflow-hidden" style={{ borderColor: C.navy }}>
+          <ClientCollapsibleSection title="Performance, frais et fiscalité"><ClientPerformanceCosts portefeuilles={portefeuilles} devise={devise}/></ClientCollapsibleSection>
+        </>}
+        tresorerie={<>
+          {clientHasForecast(typeInstitution)&&<ClientCollapsibleSection title="Prévisions de trésorerie"><ClientForecastSummary forecast={forecast} devise={devise} settings={forecastSettings} update={updateForecastSettings} goClient={goClient} source={forecastSettings.institutionFlows?'import':politiqueHorizonsNormalisee.almSource} type={typeInstitution}/></ClientCollapsibleSection>}
+
+          {forecast&&<ClientCollapsibleSection title="Capacité immédiate et future"><ClientFutureCapacity key={typeInstitution} forecast={forecast} settings={forecastSettings} portefeuilles={portefeuilles} devise={devise} liquiditeDisponible={liquiditeDisponible} type={typeInstitution}/></ClientCollapsibleSection>}
+
+          <Card className="p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <Eyebrow>Prochaines tombées financières</Eyebrow>
+            <div className="text-sm font-semibold" style={{color:C.ink}}>
+              Liquidité prévisionnelle : {fmt(Math.round(liquiditePrevisionnelleIndicateurs))} {deviseLiquiditePrevisionnelle}
+            </div>
+            {!clientHasForecast(typeInstitution) && <div className="text-sm mt-1" style={{color:C.sub}}>Les projections institutionnelles ALM sont disponibles pour les profils assurance et retraite. Consultez ici les tombées des portefeuilles.</div>}
+          </div>
+          <Btn tone="ghost" onClick={()=>setDetailsLiquiditePrevisionnelleOuverts(true)}>Voir les tombées →</Btn>
+        </div>
+      </Card>
+        </>}
+        politique={<>
+          <ClientCollapsibleSection title="Politique de placement · horizons de ressources">
+      <Card className="p-4" style={{ borderColor: '#D8DFEF' }}>
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <Eyebrow>Politique de placement · horizons de ressources</Eyebrow>
+            <div className="text-sm font-bold" style={{ color: C.ink }}>
+              {CLIENT_INSTITUTION_ASSET_CLASS_PRESETS[typeInstitution]?.label} · Ressources Court / Moyen / Long terme
+            </div>
+            <div className="text-[10px] mt-1" style={{ color: C.sub }}>
+              Ressources cibles, engagements saisis et placements détenus par horizon estimé. Les horizons des positions sont indicatifs, non des affectations comptables certifiées.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="text-[10px] font-semibold"
+            style={{ color: C.indigo }}
+            onClick={ouvrirParametrage}
+          >
+            Modifier la politique →
+          </button>
+        </div>
+        <div className="mt-3 p-3 rounded-xl border" style={{borderColor:C.line}}>
+          <div className="text-xs font-bold" style={{color:C.ink}}>Allocation cible par devise · patrimoine global</div>
+          <div className="flex flex-wrap gap-3 mt-2">{(politiqueHorizons.currencyTargets || []).map(row=><div key={row.code} className="text-xs" style={{color:C.sub}}><b style={{color:C.ink}}>{row.code} · {Number(row.pct).toFixed(2)} %</b> — {fmt(patrimoine*Number(row.pct)/100)} {devise}</div>)}</div>
+        </div>
+        <div className="grid grid-cols-3 gap-3 mt-3">
+          {CLIENT_PLACEMENT_HORIZONS.map((horizon) => {
+            const pct = Number(
+              politiqueHorizonsNormalisee.ressourcesPct[horizon.id] || 0
+            );
+            return (
+              <div
+                key={horizon.id}
+                className="p-3 rounded-xl border"
+                style={{ borderColor: C.line, background: '#FAFBFD' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold" style={{ color: C.ink }}>
+                    {horizon.label}
+                  </span>
+                  <Badge tone={horizon.id === 'court' ? 'teal' : horizon.id === 'moyen' ? 'gold' : 'navy'}>
+                    {pct.toFixed(2)} %
+                  </Badge>
+                </div>
+                <div className="text-[9px] mt-1 font-semibold" style={{ color: C.gold }}>
+                  {horizon.plage}
+                </div>
+                <div className="text-[9px] mt-1" style={{ color: C.sub }}>
+                  Enveloppe cible <ClientForecastIndicatorInfo label={"Enveloppe cible"} note={"Montant théorique des ressources affectées à cet horizon selon la politique de placement. Calcul : patrimoine consolidé × pourcentage cible de cet horizon."} anchored /> : {fmt(Math.round((patrimoine * pct) / 100))} {devise}
+                </div>
+                <div className="text-[10px] mt-2" style={{color:C.sub}}>{clientAlmProfile(typeInstitution).context[CLIENT_PLACEMENT_HORIZONS.indexOf(horizon)]}</div>
+                {(() => {
+                  const row = politiqueHorizonsNormalisee.engagements?.[horizon.id];
+                  const entered = clientAlmIsEntered(row,typeInstitution);
+                  const need = convertCurrency(clientAlmNeed(row,typeInstitution).need,'XOF',devise);
+                  const target = patrimoine*pct/100;
+                  const actual = conformitePolitiquePlacement.horizonSummary.find(h=>h.id===horizon.id)?.actualAmount || 0;
+                  return <div className="mt-3 space-y-1 text-[10px]" style={{color:C.ink}}>
+                    {politiqueHorizonsNormalisee.almSource === 'demo' && <div style={{color:C.sub}}>Hypothèses fictives · simulation</div>}
+                    {forecast&&<ClientHorizonForecast key={`${typeInstitution}-${horizon.id}`} horizon={forecast.horizons.find(item=>item.id===horizon.id)} settings={forecastSettings} target={target} devise={devise} />}
+                    <div>Besoin net <ClientForecastIndicatorInfo label={"Besoin net"} note={"Besoin de financement issu des hypothèses ALM renseignées dans la politique de placement, avant ajustement par le scénario. Calcul : max(0 ; décaissements − encaissements bruts + marge de sécurité)."} anchored /> : <b>{entered ? `${fmt(need)} ${devise}` : 'Non renseigné'}</b></div>
+                    <div>Écart cible / besoin <ClientForecastIndicatorInfo label={"Écart cible / besoin"} note={"Enveloppe cible − besoin net ALM. Positif : cible supérieure au besoin ; négatif : ressources cibles insuffisantes ; nul : équilibre. Ne mesure pas la liquidité réelle."} anchored /> : <b style={{color:target>=need?C.teal:C.coral}}>{entered?`${fmt(target-need)} ${devise}`:'—'}</b></div>
+                    <div>Taux de couverture cible <ClientForecastIndicatorInfo label={"Taux de couverture cible"} note={"Enveloppe cible ÷ besoin net ALM × 100. Au-dessus de 100 % : cible supérieure au besoin ; en dessous : couverture théorique insuffisante. Si le besoin est nul, le ratio ne s’applique pas. Ce ratio ne mesure pas la couverture effective par les actifs."} anchored /> : <b style={{color:entered && target<need?C.coral:C.teal}}>{!entered?'—':need>0?`${(target/need*100).toFixed(1)} %`:'Aucun besoin'}</b></div>
+                    <div>Placements estimés <ClientForecastIndicatorInfo label={"Placements estimés"} note={"Somme des montants des positions attribuées à cet horizon dans le calcul de conformité de la politique. Ce montant estimé ne correspond pas nécessairement à des liquidités mobilisables à cette échéance."} anchored /> : <b>{fmt(actual)} {devise}</b></div>
+                    <div>Écart placements / cible <ClientForecastIndicatorInfo label={"Écart placements / cible"} note={"Placements estimés − enveloppe cible. Positif : allocation supérieure à la cible ; négatif : allocation inférieure ; nul : alignement. La couleur indique le signe, sans remplacer les contrôles de conformité et leur tolérance."} anchored /> : <b style={{color:actual<target?C.coral:actual>target?C.teal:C.sub}}>{fmt(actual-target)} {devise}</b></div>
+                    <div className="mt-2 pt-2" style={{borderTop:`1px solid ${C.line}`}}><b>Composition des placements</b></div>
+                    {Object.entries(conformitePolitiquePlacement.horizonByClass[horizon.id] || {}).filter(([,amount])=>amount>0).sort((a,b)=>b[1]-a[1]).map(([classe,amount])=><div key={classe} className="flex justify-between gap-2"><span>{classe}</span><span style={F_MONO}>{fmt(amount)} · {actual>0?(amount/actual*100).toFixed(1):'0'}%</span></div>)}
+                    {actual===0&&<div>Aucun placement identifié.</div>}
+                  </div>;
+                })()}
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      </ClientCollapsibleSection>
+
+          <Card className="p-0 overflow-hidden" style={{ borderColor: C.navy }}>
         <div className="p-4 flex items-start justify-between gap-4 flex-wrap">
           <div>
             <Eyebrow>Contrôle des limites d&apos;allocation</Eyebrow>
@@ -48607,7 +48888,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         )}
       </Card>
 
-      {conformitePolitiquePlacement.alerts.length > 0 && (
+          {conformitePolitiquePlacement.alerts.length > 0 && (
         <Card
           className="p-4"
           style={{
@@ -48702,10 +48983,9 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           </div>
         </Card>
       )}
-
-
-      {forecast&&<ClientCollapsibleSection title="Capacité immédiate et future"><ClientFutureCapacity key={typeInstitution} forecast={forecast} settings={forecastSettings} portefeuilles={portefeuilles} devise={devise} liquiditeDisponible={liquiditeDisponible} type={typeInstitution}/></ClientCollapsibleSection>}
-      <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
+        </>}
+        opportunites={<>
+          <Card className="p-0 overflow-hidden" style={{ borderColor: '#D8DFEF' }}>
         <div
           className="p-5 flex items-start justify-between gap-4 flex-wrap"
           style={{ background: '#F4F6FB' }}
@@ -48925,7 +49205,7 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
         )}
       </Card>
 
-      <Card className="p-4" style={{ background: '#F7F8FA' }}>
+          <Card className="p-4" style={{ background: '#F7F8FA' }}>
         <div className="flex items-center justify-between gap-4 flex-wrap">
           <div>
             <div className="text-sm font-semibold" style={{ color: C.ink }}>
@@ -48941,6 +49221,8 @@ function ClientDashboard({ goClient, devise, onDeviseChange, orders }) {
           </Btn>
         </div>
       </Card>
+        </>}
+      />
 
       {classeOpportuniteSelectionnee && (
         <div
@@ -67159,7 +67441,7 @@ export default function App() {
             </div>
           </aside>
 
-          <main className={`flex-1 p-8 min-w-0 overflow-x-hidden ${workspace === 'client' && clientDark ? 'gl-dark' : ''}`}>
+          <main className={`flex-1 p-8 min-w-0 overflow-x-hidden ${workspace === 'client' && clientDark ? 'gl-dark' : ''}`} style={workspace === 'client' && clientScreen === 'client-dashboard' ? { overflowX: 'clip' } : undefined}>
             {workspace === 'client' && <div className="flex justify-end mb-4"><button type="button" aria-pressed={clientDark} onClick={()=>setClientDark(v=>!v)} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border text-xs font-semibold" style={{background:C.card,borderColor:C.line,color:C.ink}}>{clientDark?<Sun size={16}/>:<Moon size={16}/>} {clientDark?'Mode clair':'Mode sombre'}</button></div>}
             {workspace === 'gestionnaire' && (
               <>
